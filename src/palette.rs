@@ -111,7 +111,7 @@ impl Palette {
             divider: hexa(0x000000, 0.07),
             text: hexa(0x000000, 0.90),
             text_secondary: hexa(0x000000, 0.62),
-            text_tertiary: hexa(0x000000, 0.45),
+            text_tertiary: hexa(0x000000, 0.52),
             accent: hex(accent),
             accent_text: accent_on(accent),
             hover: hexa(0x000000, 0.04),
@@ -151,7 +151,7 @@ impl Palette {
             divider: hexa(0xFFFFFF, 0.07),
             text: hexa(0xFFFFFF, 0.94),
             text_secondary: hexa(0xFFFFFF, 0.70),
-            text_tertiary: hexa(0xFFFFFF, 0.46),
+            text_tertiary: hexa(0xFFFFFF, 0.52),
             accent: hex(accent),
             // Fluent: text on a light accent fill is dark
             accent_text: accent_on(accent),

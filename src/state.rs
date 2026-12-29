@@ -1521,6 +1521,9 @@ pub struct Settings {
     /// user folded shut. A page not listed here is shown open. Studio-side only.
     #[serde(default)]
     pub pref_collapsed: Vec<String>,
+    /// The page the studio showed last, opened again on the next start.
+    #[serde(default)]
+    pub last_page: i32,
     /// Behavior: desktop chrome master switches — each defaults on; off
     /// hides that whole surface from the desktop (see Desktop page).
     #[serde(default = "yes")]
@@ -1802,6 +1805,7 @@ impl Default for Settings {
             animations: "system".into(),
             theme: "system".into(),
             pref_collapsed: Vec::new(),
+            last_page: 0,
             show_taskbar: true,
             show_widgets: true,
             show_start_menu: true,
