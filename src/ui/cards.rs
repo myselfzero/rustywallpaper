@@ -34,7 +34,84 @@ fn beside(control: AnyElement) -> Div {
     h_flex().flex_shrink_1().min_w_0().max_w_full().ml_auto().flex_wrap().child(control)
 }
 
+/// How long a button takes to settle back up after it is let go, ms. The
+/// sink while it is held is immediate, so the press is felt at once.
+pub(crate) const PRESS_MS: u64 = 130;
+
+/// The key the saved press uses for an element id: its own name where it has
+/// one, its debug form otherwise. Only identity matters, never the text.
+fn press_key(id: &ElementId) -> SharedString {
+    match id {
+        ElementId::Name(n) => SharedString::from(format!("press:{}", n)),
+        ElementId::NamedInteger(n, k) => SharedString::from(format!("press:{n}:{k}")),
+        other => SharedString::from(format!("press:{other:?}")),
+    }
+}
+
 impl Studio {
+    /// The shared press feel for every card button: while the pointer holds
+    /// the button down it dims a little and sits 1px lower; let go, it settles
+    /// back over `PRESS_MS` with an ease-out. The held button's key lives in
+    /// `self.pressed_button` so the look survives any re-render of the row and
+    /// is never stuck on after a press that ends off the button
+    /// (`on_mouse_up_out` clears it). `el` must be built with the same `id`.
+    pub(crate) fn pressable(
+        &self,
+        el: gpui::Stateful<gpui::Div>,
+        id: &ElementId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = press_key(id);
+        let down = self.pressed_button.as_ref() == Some(&key);
+        let el = el
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let key = key.clone();
+                    move |this, _: &MouseDownEvent, _, cx| {
+                        if this.pressed_button.as_ref() != Some(&key) {
+                            this.pressed_button = Some(key.clone());
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.pressed_button.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.pressed_button.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            );
+        if !self.animations() {
+            // Animations off: the press still has to show, so it dims while held.
+            return el.active(|s| s.opacity(0.8)).into_any_element();
+        }
+        let anim_id: ElementId = (key, usize::from(down)).into();
+        el.with_animation(
+            anim_id,
+            Animation::new(std::time::Duration::from_millis(PRESS_MS))
+                .with_easing(crate::motion::ease_out_quint()),
+            move |el, t| {
+                if down {
+                    el.opacity(1.0 - 0.16 * t).mt(px(1.0 * t))
+                } else {
+                    el.opacity(0.84 + 0.16 * t).mt(px(1.0 * (1.0 - t)))
+                }
+            },
+        )
+        .into_any_element()
+    }
+
     /// A section heading: `pt_5 pb_1 text_sm semibold` (RustyFiles'
     /// `section()`).
     pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
@@ -218,14 +295,16 @@ impl Studio {
     /// hover fill over glass or Mica, keyboard-reachable. `label`
     /// carries the state when a button is the value display.
     pub(crate) fn card_button(
+        &self,
         p: &Palette,
         id: impl Into<ElementId>,
         label: String,
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        let id: ElementId = id.into();
         let mut btn = div()
-            .id(id)
+            .id(id.clone())
             .h(px(32.))
             .px_4()
             .flex()
@@ -235,7 +314,6 @@ impl Studio {
             .text_sm()
             .cursor_pointer()
             .tab_index(0)
-            .active(|s| s.opacity(0.8))
             .child(crate::i18n::t(&label).to_string())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| pick(this, cx)));
         btn = if p.liquid {
@@ -249,7 +327,7 @@ impl Studio {
                 .text_color(p.text)
                 .hover(|s| s.bg(p.pressed))
         };
-        btn.into_any_element()
+        self.pressable(btn, &id, cx)
     }
 }
 
@@ -262,6 +340,7 @@ impl Studio {
     /// over glass / selection fill over Mica. Kept 28px tall: the
     /// segment and cycler rows that use it were tuned at that height.
     pub(crate) fn pref_button(
+        &self,
         p: &Palette,
         id: impl Into<ElementId>,
         label: String,
@@ -269,8 +348,9 @@ impl Studio {
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        let id: ElementId = id.into();
         let mut btn = div()
-            .id(id)
+            .id(id.clone())
             .h(px(28.))
             .px_3()
             .rounded(px(6.))
@@ -304,7 +384,7 @@ impl Studio {
                 // only read as flicker. Idle segments hover normally.
                 .when(!on, |d| d.hover(|s| s.bg(p.tile_hover)))
         };
-        btn.into_any_element()
+        self.pressable(btn, &id, cx)
     }
 
     /// A section heading (the old per-page `*_heading`).
@@ -344,6 +424,7 @@ impl Studio {
     /// segments, so a tab and a setting never disagree about what
     /// "chosen" looks like.
     pub(crate) fn tab_track(
+        &self,
         p: &Palette,
         id_of: &(dyn Fn(usize) -> ElementId + 'static),
         labels: &[&str],
@@ -356,8 +437,9 @@ impl Studio {
         for (i, label) in labels.iter().enumerate() {
             let on = current == i;
             let pk = pick.clone();
+            let seg_id = id_of(i);
             let mut seg = div()
-                .id(id_of(i))
+                .id(seg_id.clone())
                 .flex_1()
                 .min_w_0()
                 .h(px(30.))
@@ -378,14 +460,13 @@ impl Studio {
                 seg.text_color(p.text_secondary)
                     .hover(|s| s.text_color(p.text))
             };
-            row.push(
-                seg.child(crate::i18n::t(label).to_string())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        pk(this, i);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+            let seg = seg
+                .child(crate::i18n::t(label).to_string())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    pk(this, i);
+                    cx.notify();
+                }));
+            row.push(self.pressable(seg, &seg_id, cx));
         }
         h_flex()
             .w_full()

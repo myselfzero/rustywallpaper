@@ -414,10 +414,11 @@ pub(crate) struct Studio {
     pub(crate) pref_query: Entity<InputState>,
     /// Preferences rail category being shown (index into `preferences_nav::CATS`).
     pub(crate) pref_cat: usize,
-    /// Page open inside that category; `None` = the category's list of pages.
-    pub(crate) pref_page: Option<usize>,
-    /// Card index on `pref_page` to highlight after a search jump.
-    pub(crate) pref_flash: Option<usize>,
+    /// `(page, card)` to highlight after a search jump.
+    pub(crate) pref_flash: Option<(usize, usize)>,
+    /// The button held down right now, by its press key (`ui::cards::pressable`);
+    /// drives the shared press sink and settle.
+    pub(crate) pressed_button: Option<gpui::SharedString>,
     /// Startup-task state as last answered by the engine (`None` = unknown).
     pub(crate) startup_known: Option<bool>,
     /// Day/night edits set this; `render_preferences` drains it into
@@ -1576,8 +1577,8 @@ impl Studio {
             widget_field_sync: None,
             pref_query,
             pref_cat: 0,
-            pref_page: None,
             pref_flash: None,
+            pressed_button: None,
             startup_known: None,
             send_engine_settings_pending: false,
             page_anim_from: layout::PAGE_WALLPAPER,
@@ -2780,6 +2781,24 @@ impl Studio {
     /// The accent base colour currently worn (0xRRGGBB).
     pub(crate) fn accent_base(&self) -> u32 {
         self.look.accent_base
+    }
+
+    /// Applies the studio theme setting (`system` | `dark` | `light` | `glass`) to the live
+    /// window: the look is resolved again from the settings (`look_file::fallback`) and put on
+    /// the window the way startup does. Saves the setting.
+    pub(crate) fn set_theme(&mut self, theme: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.theme.eq_ignore_ascii_case(theme) {
+            return;
+        }
+        self.settings.theme = theme.to_string();
+        let _ = save_settings(&self.settings);
+        let build = rustywall_win::session::windows_build();
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let resolved = crate::look_file::fallback(None, system_dark, &self.settings, build);
+        self.apply_resolved_look(resolved, window, cx);
     }
 
     /// Applies a new accent everywhere: palette, brand mark, window/tray
@@ -5428,7 +5447,7 @@ impl Studio {
                 )
             });
         if library_empty {
-            col = col.child(Self::card_button(
+            col = col.child(self.card_button(
                 &p,
                 "empty-open-library",
                 crate::i18n::t("Open library folder").into(),

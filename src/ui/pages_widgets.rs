@@ -236,6 +236,7 @@ impl Studio {
 
     /// Unbiased (Mica) delegate; see the doc on the `wgt_` helper.
     pub(crate) fn wgt_button(
+        &self,
         p: &Palette,
         id: impl Into<ElementId>,
         label: String,
@@ -243,7 +244,7 @@ impl Studio {
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        Self::pref_button(p, id, label, on, cx, pick)
+        self.pref_button(p, id, label, on, cx, pick)
     }
 
     /// Display-short filename: keep head + tail so long wallpaper names
@@ -313,7 +314,7 @@ impl Studio {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| playing_path.clone());
-                        layout_row.push(Self::wgt_button(
+                        layout_row.push(self.wgt_button(
                             &p,
                             "wgt-layout-general",
                             crate::i18n::t("General").into(),
@@ -324,7 +325,7 @@ impl Studio {
                             },
                         ));
                         let playing_path_for_layout = playing_path.clone();
-                        layout_row.push(Self::wgt_button(
+                        layout_row.push(self.wgt_button(
                             &p,
                             "wgt-layout-playing",
                             if has_specific {
@@ -344,7 +345,7 @@ impl Studio {
                             },
                         ));
                         if self.widget_edit_manual {
-                            layout_row.push(Self::wgt_button(
+                            layout_row.push(self.wgt_button(
                                 &p,
                                 "wgt-layout-follow",
                                 crate::i18n::t("Follow playing").into(),
@@ -676,21 +677,21 @@ impl Studio {
             h_flex()
                 .w_full()
                 .gap_1()
-                .child(Self::card_button(&p, "wgt-show-all", "Show all".into(), cx, |this, cx| {
+                .child(self.card_button(&p, "wgt-show-all", "Show all".into(), cx, |this, cx| {
                     if let Some(c) = this.widgets_cfg.as_mut() {
                         for w in &mut c.widgets { w.enabled = true; }
                     }
                     this.send_widgets_config(cx);
                     cx.notify();
                 }))
-                .child(Self::card_button(&p, "wgt-hide-all", "Hide all".into(), cx, |this, cx| {
+                .child(self.card_button(&p, "wgt-hide-all", "Hide all".into(), cx, |this, cx| {
                     if let Some(c) = this.widgets_cfg.as_mut() {
                         for w in &mut c.widgets { w.enabled = false; }
                     }
                     this.send_widgets_config(cx);
                     cx.notify();
                 }))
-                .child(Self::card_button(
+                .child(self.card_button(
                     &p,
                     "wgt-clear",
                     if self.widget_clear_armed
@@ -732,7 +733,7 @@ impl Studio {
         );
 
         left_kids.push(
-            Self::card_button(&p, "wgt-starter", "Add starter pack".into(), cx, |this, cx| {
+            self.card_button(&p, "wgt-starter", "Add starter pack".into(), cx, |this, cx| {
                 let pack = rustywall_core::widgets::WidgetsSettings::starter_pack(1920, 1080);
                 let mut born: Vec<String> = Vec::new();
                 if let Some(c) = this.widgets_cfg.as_mut() {
@@ -1327,7 +1328,7 @@ impl Studio {
                 {
                     let uid_a = w.uid.clone();
                     let on_auto = w.monitor.is_empty();
-                    mon_btns.push(Self::wgt_button(&p, "wgt-mon-auto", "Auto".into(), on_auto, cx, move |this, cx| {
+                    mon_btns.push(self.wgt_button(&p, "wgt-mon-auto", "Auto".into(), on_auto, cx, move |this, cx| {
                         let uid = uid_a.clone();
                         if let Some(c) = this.widgets_cfg.as_mut() {
                             if let Some(inst) = c.widgets.iter_mut().find(|x| x.uid == uid) {
@@ -1342,7 +1343,7 @@ impl Studio {
                         let (ml, mt, mw, mh) = (m.4, m.5, m.1 as i32, m.2 as i32);
                         let on_m = w.monitor == m.0;
                         let uid_b = w.uid.clone();
-                        mon_btns.push(Self::wgt_button(&p, format!("wgt-mon-{i}"), mon_label(m, i), on_m, cx, move |this, cx| {
+                        mon_btns.push(self.wgt_button(&p, format!("wgt-mon-{i}"), mon_label(m, i), on_m, cx, move |this, cx| {
                             let uid = uid_b.clone();
                             if let Some(c) = this.widgets_cfg.as_mut() {
                                 if let Some(inst) = c.widgets.iter_mut().find(|x| x.uid == uid).cloned() {
@@ -1676,7 +1677,7 @@ impl Studio {
                     // focus goal minutes stepper
                     "nothing_uptime" => {
                         let cur: i32 = w.param.trim().parse().unwrap_or(25);
-                        let minus = Self::pref_button(&p, "wgt-focus-minus", "−".into(), false, cx, |this, cx| {
+                        let minus = self.pref_button(&p, "wgt-focus-minus", "−".into(), false, cx, |this, cx| {
                             if let (Some(uid), Some(cfg)) = (this.widget_sel.clone(), this.widget_cfg_mut()) {
                                 if let Some(inst) = cfg.widgets.iter_mut().find(|x| x.uid == uid) {
                                     let v: i32 = inst.param.trim().parse().unwrap_or(25);
@@ -1686,7 +1687,7 @@ impl Studio {
                             this.send_widgets_config(cx);
                             cx.notify();
                         });
-                        let plus = Self::pref_button(&p, "wgt-focus-plus", "+".into(), false, cx, |this, cx| {
+                        let plus = self.pref_button(&p, "wgt-focus-plus", "+".into(), false, cx, |this, cx| {
                             if let (Some(uid), Some(cfg)) = (this.widget_sel.clone(), this.widget_cfg_mut()) {
                                 if let Some(inst) = cfg.widgets.iter_mut().find(|x| x.uid == uid) {
                                     let v: i32 = inst.param.trim().parse().unwrap_or(25);
@@ -1971,7 +1972,7 @@ impl Studio {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .child(Input::new(&self.widget_param_state).appearance(false).px_0()),
                             )
-                            .child(Self::card_button(
+                            .child(self.card_button(
                                 &p,
                                 "wgt-photo-lib",
                                 crate::i18n::t("Use library folder").into(),

@@ -647,7 +647,7 @@ impl Studio {
                                 .gap_2()
                                 .justify_between()
                                 .child(div().text_xs().text_color(p.text_secondary).child(rec_title))
-                                .child(Self::card_button(
+                                .child(self.card_button(
                                     &p,
                                     "perf-recommended",
                                     crate::i18n::t("Apply").to_string(),
@@ -704,7 +704,7 @@ impl Studio {
         }
 
         // ---- Technical details (raw groups, collapsed) --------------
-        let details_btn = Self::card_button(&p, "perf-details-toggle",
+        let details_btn = self.card_button(&p, "perf-details-toggle",
             if self.perf_details_open { "Hide technical details".into() } else { "Show technical details".into() }, cx, |this, cx| {
                 this.perf_details_open = !this.perf_details_open;
                 cx.notify();

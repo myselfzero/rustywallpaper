@@ -1512,6 +1512,15 @@ pub struct Settings {
     /// parser would reject the key).
     #[serde(default = "anim_system")]
     pub animations: String,
+    /// Appearance: window theme (`system` | `dark` | `light` | `glass`).
+    /// `system` follows Windows' light/dark setting; a RustyFiles look file
+    /// still wins while it is there. Studio-side only.
+    #[serde(default = "system_str")]
+    pub theme: String,
+    /// Preferences: ids of the pages (see `ui::preferences_nav::PAGES`) the
+    /// user folded shut. A page not listed here is shown open. Studio-side only.
+    #[serde(default)]
+    pub pref_collapsed: Vec<String>,
     /// Behavior: desktop chrome master switches — each defaults on; off
     /// hides that whole surface from the desktop (see Desktop page).
     #[serde(default = "yes")]
@@ -1662,6 +1671,9 @@ pub fn icon_design_default() -> String {
 pub fn anim_system() -> String {
     "system".into()
 }
+pub fn system_str() -> String {
+    "system".into()
+}
 pub fn one() -> f64 {
     1.0
 }
@@ -1788,6 +1800,8 @@ impl Default for Settings {
             font_family: String::new(),
             text_percent: 100,
             animations: "system".into(),
+            theme: "system".into(),
+            pref_collapsed: Vec::new(),
             show_taskbar: true,
             show_widgets: true,
             show_start_menu: true,

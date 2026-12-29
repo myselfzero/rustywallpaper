@@ -392,7 +392,7 @@ pub(crate) fn inspector_cards(&self, p: &Palette, cx: &mut Context<Self>) -> Vec
                     .child(label)
                     .into_any_element()
             } else {
-                Self::card_button(&p, "insp-workshop-fetch", label, cx, |this, cx| {
+                self.card_button(&p, "insp-workshop-fetch", label, cx, |this, cx| {
                     this.fetch_workshop_details(true, cx);
                 })
             };

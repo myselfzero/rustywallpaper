@@ -383,7 +383,7 @@ impl Studio {
         let transition_time_row = {
             let mut row: Vec<AnyElement> = Vec::new();
             for (ms, label) in [(0u64, "Off"), (300, "0.3s"), (500, "0.5s"), (1000, "1s")] {
-                row.push(Self::pref_button(
+                row.push(self.pref_button(
                     &p,
                     format!("pref-xtime-{ms}"),
                     label.into(),
@@ -952,7 +952,7 @@ impl Studio {
             )
             .child(div().flex_1().min_w_0().into_any_element())
             .child(
-                Self::card_button(
+                self.card_button(
                     &p,
                     "pref-light-make",
                     if light_has {
@@ -1040,7 +1040,7 @@ impl Studio {
                             .child(ffmpeg_line),
                     ),
             )
-            .child(Self::card_button(
+            .child(self.card_button(
                 &p,
                 "pref-ffmpeg-install",
                 if self.ffmpeg_installing {
@@ -1398,7 +1398,7 @@ impl Studio {
                         h_flex()
                             .gap_1()
                             .children([
-                                Self::pref_button(
+                                self.pref_button(
                                     &p,
                                     "pref-day-hour",
                                     crate::i18n::tf("Day {hour}", &[("hour", self.settings.day_hour.to_string())]),
@@ -1412,7 +1412,7 @@ impl Studio {
                                     },
                                 )
                                 .into_any_element(),
-                                Self::pref_button(
+                                self.pref_button(
                                     &p,
                                     "pref-night-hour",
                                     crate::i18n::tf("Night {hour}", &[("hour", self.settings.night_hour.to_string())]),
@@ -1592,7 +1592,7 @@ impl Studio {
             let cur = self.settings.text_percent;
             let mut row: Vec<AnyElement> = Vec::new();
             for pct in [87u16, 93, 100, 112, 125] {
-                row.push(Self::pref_button(
+                row.push(self.pref_button(
                     &p,
                     format!("pref-textsize-{}", pct),
                     format!("{}%", pct),
@@ -1606,13 +1606,13 @@ impl Studio {
         let anim_body = {
             let cur = crate::motion::AnimPref::parse(&self.settings.animations);
             h_flex().w_full().gap_1().children([
-                Self::pref_button(&p, "pref-anim-system", "System".into(), cur == crate::motion::AnimPref::System, cx, |this, cx| {
+                self.pref_button(&p, "pref-anim-system", "System".into(), cur == crate::motion::AnimPref::System, cx, |this, cx| {
                     this.set_anim_pref(crate::motion::AnimPref::System, cx);
                 }).into_any_element(),
-                Self::pref_button(&p, "pref-anim-on", "On".into(), cur == crate::motion::AnimPref::On, cx, |this, cx| {
+                self.pref_button(&p, "pref-anim-on", "On".into(), cur == crate::motion::AnimPref::On, cx, |this, cx| {
                     this.set_anim_pref(crate::motion::AnimPref::On, cx);
                 }).into_any_element(),
-                Self::pref_button(&p, "pref-anim-off", "Off".into(), cur == crate::motion::AnimPref::Off, cx, |this, cx| {
+                self.pref_button(&p, "pref-anim-off", "Off".into(), cur == crate::motion::AnimPref::Off, cx, |this, cx| {
                     this.set_anim_pref(crate::motion::AnimPref::Off, cx);
                 }).into_any_element(),
             ]).into_any_element()
@@ -1623,7 +1623,7 @@ impl Studio {
             Some(IC[22]),
             crate::i18n::t("Reset defaults"),
             "",
-            Self::card_button(&p, "pref-reset", "Reset…".into(), cx, |this, cx| {
+            self.card_button(&p, "pref-reset", "Reset…".into(), cx, |this, cx| {
                 let prev = this.settings.clone();
                 this.settings = Settings::default();
                 // The version marker is not a preference; keep the update
@@ -1652,7 +1652,7 @@ impl Studio {
                 crate::i18n::t("Export or import a setup"),
                 "",
                 h_flex().w_full().gap_1().children([
-                    Self::card_button(&p, "pref-setup-export", "Export setup".into(), cx, |this, cx| {
+                    self.card_button(&p, "pref-setup-export", "Export setup".into(), cx, |this, cx| {
                         match this.export_setup() {
                             Ok(path) => this.toast(&crate::i18n::tf("Setup exported to {path}", &[("path", path)]), cx),
                             Err(e) => this.note = Some(e),
@@ -1660,7 +1660,7 @@ impl Studio {
                         cx.notify();
                     })
                     .into_any_element(),
-                    Self::card_button(&p, "pref-setup-import", "Import setup".into(), cx, |this, cx| {
+                    self.card_button(&p, "pref-setup-import", "Import setup".into(), cx, |this, cx| {
                         match this.import_setup(cx) {
                             Ok(summary) => this.toast(&summary, cx),
                             Err(e) => this.note = Some(e),
@@ -1718,7 +1718,7 @@ impl Studio {
                 }
             }
             if !upd_managed {
-                buttons.push(Self::card_button(
+                buttons.push(self.card_button(
                     &p,
                     "pref-update-check",
                     if self.update_checking { crate::i18n::t("Checking…").into() } else { crate::i18n::t("Check now").into() },
@@ -1749,7 +1749,7 @@ impl Studio {
                     } else {
                         crate::i18n::t("Update now").into()
                     };
-                    buttons.push(Self::card_button(
+                    buttons.push(self.card_button(
                         &p,
                         "pref-update-install",
                         label,
@@ -1763,7 +1763,7 @@ impl Studio {
                     ));
                 }
                 if let Some(url) = release_url {
-                    buttons.push(Self::card_button(
+                    buttons.push(self.card_button(
                         &p,
                         "pref-update-open",
                         crate::i18n::t("Open release page").into(),
@@ -1812,7 +1812,7 @@ impl Studio {
                     &[("name", link.name.to_string()), ("subtitle", crate::i18n::t(link.subtitle).to_string())],
                 ),
                 link.url,
-                Self::card_button(&p, format!("pref-link-{}", link.name), "Open".into(), cx, move |this, cx| {
+                self.card_button(&p, format!("pref-link-{}", link.name), "Open".into(), cx, move |this, cx| {
                     Self::open_url(&url);
                     cx.notify();
                 }),
@@ -1825,7 +1825,7 @@ impl Studio {
                 Some(IC[20]),
                 &crate::i18n::tf("Get wallpapers · {name}", &[("name", src.name.to_string())]),
                 src.url,
-                Self::card_button(&p, format!("pref-src-{}", src.name), "Open".into(), cx, move |this, cx| {
+                self.card_button(&p, format!("pref-src-{}", src.name), "Open".into(), cx, move |this, cx| {
                     Self::open_url(&url);
                     cx.notify();
                 }),
@@ -1883,7 +1883,7 @@ impl Studio {
                 Some('\u{E8B7}'),
                 crate::i18n::t("Downloaded wallpapers"),
                 "",
-                Self::card_button(
+                self.card_button(
                     &p,
                     "pref-we-add-folder",
                     crate::i18n::t("Add folder…").into(),
@@ -1930,7 +1930,7 @@ impl Studio {
                     Some('\u{E8B7}'),
                     &title,
                     folder,
-                    Self::card_button(
+                    self.card_button(
                         &p,
                         format!("pref-we-folder-{index}"),
                         crate::i18n::t("Remove").into(),
@@ -1966,7 +1966,7 @@ impl Studio {
                         .child(crate::i18n::t("Fetching Workshop details…").to_string())
                         .into_any_element()
                 } else {
-                    Self::card_button(
+                    self.card_button(
                         &p,
                         "pref-workshop-fetch",
                         crate::i18n::t(if fetched > 0 {
@@ -1995,6 +1995,63 @@ impl Studio {
         // Every card is filed under one page of `preferences_nav`; the
         // rail, the page cards and the search box all read that table.
         use crate::ui::preferences_nav as nav;
+
+        // ---- theme (Appearance) -------------------------------------
+        // The studio's own theme: Windows' light/dark, dark, light or glass (HyperGlass).
+        // A RustyFiles look file supplies the theme while it is there, so the card stays out
+        // of its way.
+        let theme_card = (!self.look_watch.follows_file()).then(|| {
+            let cur = self.settings.theme.to_ascii_lowercase();
+            let mut segs: Vec<AnyElement> = Vec::new();
+            for (value, label) in [
+                ("system", "System"),
+                ("dark", "Dark"),
+                ("light", "Light"),
+                ("glass", "Glass"),
+            ] {
+                let on = cur == value;
+                let seg_id: ElementId = format!("pref-theme-{value}").into();
+                let mut seg = div()
+                    .id(seg_id.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_color(Hsla { a: 0.85, ..p.accent }));
+                seg = if on {
+                    seg.bg(p.accent)
+                        .shadow_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.accent_text)
+                } else {
+                    seg.text_color(p.text_secondary)
+                        .hover(|s| s.bg(p.hover))
+                };
+                let seg = seg
+                    .child(crate::i18n::t(label).to_string())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_theme(value, window, cx);
+                    }));
+                segs.push(self.pressable(seg, &seg_id, cx));
+            }
+            let track = h_flex()
+                .w_full()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(6.))
+                .bg(p.content_bg)
+                .border_1()
+                .border_color(p.border)
+                .children(segs)
+                .into_any_element();
+            Self::card(&p, Some('\u{E71A}'), crate::i18n::t("Theme"), "", track)
+        });
 
         let accent_card = Self::card(
             &p,
@@ -2039,7 +2096,7 @@ impl Studio {
             Some(IC[0]),
             crate::i18n::t("Live cost"),
             "",
-            Self::card_button(&p, "pref-go-performance", crate::i18n::t("Open Performance").into(), cx, |this, cx| {
+            self.card_button(&p, "pref-go-performance", crate::i18n::t("Open Performance").into(), cx, |this, cx| {
                 this.page = crate::layout::PAGE_PERFORMANCE;
                 cx.notify();
             }),
@@ -2073,7 +2130,7 @@ impl Studio {
             Some('\u{E894}'),
             "Clear cache",
             "Thumbnails, posters, previews and browser data. Your wallpapers, playlists and settings stay as they are.",
-            Self::card_button(&p, "pref-clear-cache", "Clear cache".into(), cx, |this, cx| {
+            self.card_button(&p, "pref-clear-cache", "Clear cache".into(), cx, |this, cx| {
                 this.clear_cache(cx);
             }),
         );
@@ -2082,7 +2139,7 @@ impl Studio {
             Some(IC[18]),
             crate::i18n::t("Log files"),
             "",
-            Self::card_button(&p, "pref-open-logs", "Open log folder".into(), cx, |_, cx| {
+            self.card_button(&p, "pref-open-logs", "Open log folder".into(), cx, |_, cx| {
                 crate::state::open_folder(&crate::diagnostics::state_dir());
                 cx.notify();
             }),
@@ -2094,7 +2151,7 @@ impl Studio {
             "",
             h_flex()
                 .gap_2()
-                .child(Self::card_button(
+                .child(self.card_button(
                     &p,
                     "pref-report-bug",
                     crate::i18n::t("Report a bug").into(),
@@ -2104,7 +2161,7 @@ impl Studio {
                         this.toast(crate::i18n::t("Opened the GitHub bug form in your browser"), cx);
                     },
                 ))
-                .child(Self::card_button(
+                .child(self.card_button(
                     &p,
                     "pref-report-idea",
                     crate::i18n::t("Suggest a feature").into(),
@@ -2229,7 +2286,7 @@ impl Studio {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(Self::card_button(
+                    .child(self.card_button(
                         &p,
                         "pref-icon-pick",
                         crate::i18n::t("Choose image…").into(),
@@ -2250,7 +2307,7 @@ impl Studio {
                         },
                     ))
                     .when(custom_on, |row| {
-                        row.child(Self::card_button(
+                        row.child(self.card_button(
                             &p,
                             "pref-icon-reset",
                             crate::i18n::t("Use the built-in icon").into(),
@@ -2280,7 +2337,8 @@ impl Studio {
         let mut page_cards: Vec<Vec<AnyElement>> =
             (0..nav::PAGES.len()).map(|_| Vec::new()).collect();
         let slot = |id: &str| nav::page_index(id).expect("preferences_nav has the page");
-        page_cards[slot("theme")] = vec![accent_card, icon_card, font_card, textsize_card];
+        page_cards[slot("theme")] =
+            theme_card.into_iter().chain([accent_card, icon_card, font_card, textsize_card]).collect();
         page_cards[slot("motion")] = vec![anim_card, transition_card];
         let mut playback = self.perf_playback_cards(cx);
         playback.push(performance_card);
@@ -2311,15 +2369,12 @@ impl Studio {
         let searching = !query.is_empty();
         let hits = nav::search(&query, |k| crate::i18n::t(k).to_string());
         let cat_ix = self.pref_cat.min(nav::CATS.len() - 1);
-        let open_page = self.pref_page.filter(|&pi| pi < nav::PAGES.len() && !searching);
-        let rail_cat = match open_page {
-            Some(pi) => nav::PAGES[pi].cat,
-            None => cat_ix,
-        };
+        let rail_cat = cat_ix;
 
         // The scroll pane's children are the scroll targets: item 0 is the
-        // heading and each card follows at `1 + card index`, so a search
-        // hit can bring its card to the top of the pane.
+        // heading, then each page's fold header row and, while the page is
+        // open, its cards. `nav::body_index` works out where a card sits, so
+        // a search hit can bring its card to the top of the pane.
         let mut body: Vec<AnyElement> = Vec::new();
         if searching {
             if hits.is_empty() {
@@ -2370,10 +2425,16 @@ impl Studio {
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.pref_cat = hit_cat;
-                            this.pref_page = Some(page_ix);
-                            this.pref_flash = Some(card_ix);
+                            // A jump opens the page it lands on and scrolls to its card.
+                            let page_id = nav::PAGES[page_ix].id;
+                            this.settings.pref_collapsed.retain(|id| id != page_id);
+                            save_settings(&this.settings);
+                            this.pref_flash = Some((page_ix, card_ix));
                             this.pref_query.update(cx, |st, cx| st.set_value("", window, cx));
-                            this.preferences_scroll.scroll_to_top_of_item(1 + card_ix);
+                            let index = nav::body_index(hit_cat, page_ix, card_ix, |id| {
+                                this.settings.pref_collapsed.iter().any(|c| c == id)
+                            });
+                            this.preferences_scroll.scroll_to_top_of_item(index);
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_millis(1600))
@@ -2389,65 +2450,6 @@ impl Studio {
                         .into_any_element(),
                 );
             }
-        } else if let Some(pi) = open_page {
-            let page = &nav::PAGES[pi];
-            let cat = &nav::CATS[page.cat];
-            let back_cat = page.cat;
-            body.push(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(
-                                h_flex()
-                                    .id("pref-back")
-                                    .px_1()
-                                    .py_0p5()
-                                    .rounded(px(5.))
-                                    .gap_1()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(p.hover))
-                                    .child(glyph('\u{E76B}', 10., p.text_secondary))
-                                    .child(crate::i18n::t(cat.name).to_string())
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                                        this.pref_cat = back_cat;
-                                        this.pref_page = None;
-                                        this.pref_flash = None;
-                                        this.preferences_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(crate::i18n::t(page.name).to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.text_secondary)
-                            .whitespace_normal()
-                            .child(crate::i18n::t(page.blurb).to_string()),
-                    )
-                    .into_any_element(),
-            );
-            for (ci, card) in std::mem::take(&mut page_cards[pi]).into_iter().enumerate() {
-                let flash = self.pref_flash == Some(ci);
-                body.push(
-                    div()
-                        .w_full()
-                        .when(flash, |d| d.rounded(px(13.)).border_1().border_color(p.accent))
-                        .child(card)
-                        .into_any_element(),
-                );
-            }
         } else {
             let cat = &nav::CATS[cat_ix];
             body.push(
@@ -2457,20 +2459,24 @@ impl Studio {
                     .child(crate::i18n::t(cat.name).to_string())
                     .into_any_element(),
             );
+            // Each page of the category is a fold section: its header row and, while the
+            // page is open, its cards. Open unless the user folded the page shut.
             for (pi, page) in nav::PAGES.iter().enumerate().filter(|(_, pg)| pg.cat == cat_ix) {
-                let cat_here = cat_ix;
+                let open = !self
+                    .settings
+                    .pref_collapsed
+                    .iter()
+                    .any(|id| id == page.id);
+                let page_id = page.id;
                 body.push(
                     h_flex()
-                        .id(("pref-page-card", pi))
+                        .id(("pref-page-head", pi))
                         .w_full()
                         .gap_3()
                         .items_center()
                         .px_3()
                         .py_2()
                         .rounded(px(10.))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.card_bg)
                         .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
                         .child(
@@ -2491,7 +2497,12 @@ impl Studio {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_0p5()
-                                .child(div().text_sm().child(crate::i18n::t(page.name).to_string()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(crate::i18n::t(page.name).to_string()),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -2500,19 +2511,42 @@ impl Studio {
                                         .child(crate::i18n::t(page.blurb).to_string()),
                                 ),
                         )
-                        .child(glyph('\u{E76C}', 12., p.text_secondary))
+                        .child(glyph(
+                            if open { '\u{E70D}' } else { '\u{E76C}' },
+                            12.,
+                            p.text_secondary,
+                        ))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            this.pref_cat = cat_here;
-                            this.pref_page = Some(pi);
-                            this.pref_flash = None;
-                            this.preferences_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                            if let Some(pos) = this
+                                .settings
+                                .pref_collapsed
+                                .iter()
+                                .position(|id| id == page_id)
+                            {
+                                this.settings.pref_collapsed.remove(pos);
+                            } else {
+                                this.settings.pref_collapsed.push(page_id.to_string());
+                            }
+                            save_settings(&this.settings);
                             cx.notify();
                         }))
                         .into_any_element(),
                 );
+                if !open {
+                    continue;
+                }
+                for (ci, card) in std::mem::take(&mut page_cards[pi]).into_iter().enumerate() {
+                    let flash = self.pref_flash == Some((pi, ci));
+                    body.push(
+                        div()
+                            .w_full()
+                            .when(flash, |d| d.rounded(px(13.)).border_1().border_color(p.accent))
+                            .child(card)
+                            .into_any_element(),
+                    );
+                }
             }
         }
-
         let rail = v_flex()
             .id("pref-rail")
             .w(px(186.))
@@ -2566,7 +2600,6 @@ impl Studio {
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.pref_cat = ci;
-                        this.pref_page = None;
                         this.pref_flash = None;
                         this.preferences_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         cx.notify();
