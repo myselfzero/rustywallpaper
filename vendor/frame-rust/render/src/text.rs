@@ -896,13 +896,29 @@ pub fn rasterize_text_rgba(
         layout.append(&fonts, &TextStyle::new(&trimmed, px_size, 0));
     }
 
+    // Wallpaper Engine places vertically centred text with the first baseline half an ascender
+    // below the middle of the box. fontdue centres the line box instead, which leaves the
+    // baseline higher by about half a descender. Top and bottom aligned text do not move.
+    let y_shift = if cfg.align_v == TextAlignV::Center {
+        let ascent = font
+            .horizontal_line_metrics(px_size)
+            .map_or(px_size * 0.8, |m| m.ascent);
+        let baseline = layout
+            .lines()
+            .and_then(|lines| lines.first())
+            .map_or(height as f32 * 0.5, |line| line.baseline_y);
+        (height as f32 * 0.5 + ascent * 0.5 - baseline).round()
+    } else {
+        0.0
+    };
+
     for glyph in layout.glyphs() {
         if glyph.width == 0 || glyph.height == 0 {
             continue;
         }
         let (metrics, bitmap) = font.rasterize_indexed(glyph.key.glyph_index, glyph.key.px);
         let gx = glyph.x.round() as i32;
-        let gy = glyph.y.round() as i32;
+        let gy = (glyph.y + y_shift).round() as i32;
 
         for row in 0..metrics.height {
             let py = gy + row as i32;
@@ -944,6 +960,137 @@ pub fn rasterize_text_rgba(
     }
 }
 
+/// Family name asked for by a `systemfont_<family>` font reference, or `None` for any other
+/// font reference.
+fn system_font_family(font_ref: &str) -> Option<&str> {
+    const PREFIX: &str = "systemfont_";
+    if font_ref.len() <= PREFIX.len()
+        || !font_ref.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX)
+    {
+        return None;
+    }
+    let family = font_ref[PREFIX.len()..].trim();
+    (!family.is_empty()).then_some(family)
+}
+
+fn font_name_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Picks the font file for `family` among Windows font registry entries
+/// (`("Segoe UI Bold (TrueType)", "segoeuib.ttf")`). A plain family entry wins over a styled one.
+fn match_system_font<'a>(family: &str, entries: &[(&str, &'a str)]) -> Option<&'a str> {
+    let want = font_name_key(family);
+    if want.is_empty() {
+        return None;
+    }
+    let mut styled = None;
+    for (value_name, file) in entries {
+        let head = match value_name.find(" (") {
+            Some(pos) if value_name.ends_with(')') => &value_name[..pos],
+            _ => *value_name,
+        };
+        let key = font_name_key(head);
+        if key == want {
+            return Some(file);
+        }
+        if styled.is_none() && key.starts_with(&want) {
+            styled = Some(*file);
+        }
+    }
+    styled
+}
+
+#[cfg(windows)]
+fn read_windows_font_registry() -> Vec<(String, String)> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+        RegEnumValueW, RegOpenKeyExW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    const FONTS_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+
+    fn read_hive(root: HKEY) -> Vec<(String, String)> {
+        let subkey: Vec<u16> = FONTS_KEY.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut key = HKEY::default();
+        // SAFETY: NUL-terminated key path and a valid out pointer for the opened key.
+        let opened =
+            unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut key) };
+        if opened != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut entries = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 512];
+            let mut name_len = name.len() as u32;
+            let mut value_type = 0u32;
+            let mut data = [0u8; 2048];
+            let mut data_len = data.len() as u32;
+            // SAFETY: every buffer is sized above and its length is passed alongside it.
+            let rc = unsafe {
+                RegEnumValueW(
+                    key,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    Some(&mut value_type),
+                    Some(data.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            index += 1;
+            if REG_VALUE_TYPE(value_type) == REG_SZ {
+                let words = (data_len as usize / 2).min(data.len() / 2);
+                let text: Vec<u16> = data[..words * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                let file = String::from_utf16_lossy(&text);
+                entries.push((
+                    String::from_utf16_lossy(&name[..name_len as usize]),
+                    file.trim_end_matches('\0').to_string(),
+                ));
+            }
+        }
+        // SAFETY: `key` was opened by RegOpenKeyExW above.
+        let _ = unsafe { RegCloseKey(key) };
+        entries
+    }
+
+    let mut entries = read_hive(HKEY_LOCAL_MACHINE);
+    entries.extend(read_hive(HKEY_CURRENT_USER));
+    entries
+}
+
+#[cfg(windows)]
+fn load_windows_system_font(family: &str) -> Option<Vec<u8>> {
+    let registry = read_windows_font_registry();
+    let entries: Vec<(&str, &str)> = registry
+        .iter()
+        .map(|(name, file)| (name.as_str(), file.as_str()))
+        .collect();
+    let file = match_system_font(family, &entries)?;
+    let path = Path::new(file);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(r"C:\Windows\Fonts").join(file)
+    };
+    std::fs::read(path).ok()
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn load_system_font_candidates(candidates: &[&str]) -> Option<Vec<u8>> {
     for path in candidates {
@@ -957,6 +1104,13 @@ pub(crate) fn load_system_font_candidates(candidates: &[&str]) -> Option<Vec<u8>
 #[cfg(not(target_os = "linux"))]
 fn load_font_bytes(assets: &SceneAssetSource, font_path: Option<&str>) -> Result<Vec<u8>, String> {
     if let Some(rel) = font_path {
+        // `systemfont_<family>` names a Windows font family instead of a file in the scene.
+        if let Some(family) = system_font_family(rel) {
+            #[cfg(windows)]
+            if let Some(bytes) = load_windows_system_font(family) {
+                return Ok(bytes);
+            }
+        }
         if let Some(bytes) = assets.read_bytes(rel) {
             return Ok(bytes);
         }
@@ -1033,6 +1187,90 @@ fn read_system_font(dirs: &[&Path], font_ref: &str) -> Option<Vec<u8>> {
     let file_name = font_ref.rsplit(['/', '\\']).next()?;
     dirs.iter()
         .find_map(|dir| std::fs::read(dir.join(file_name)).ok())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    fn centered_config() -> TextLayerConfig {
+        TextLayerConfig {
+            initial_text: "H".to_string(),
+            box_size: [240.0, 120.0],
+            padding: 0.0,
+            point_size: 12.0,
+            align_h: TextAlignH::Center,
+            align_v: TextAlignV::Center,
+            opaque_background: false,
+            bg_color: [0.0; 3],
+            max_width: None,
+            max_rows: None,
+            use_ellipsis: false,
+        }
+    }
+
+    fn segoe_font() -> Option<Font> {
+        let bytes = load_system_font_candidates(&[r"C:\Windows\Fonts\segoeui.ttf"])?;
+        Font::from_bytes(bytes, FontSettings::default()).ok()
+    }
+
+    #[test]
+    fn vertically_centred_text_puts_its_baseline_half_an_ascender_below_the_middle() {
+        let Some(font) = segoe_font() else {
+            return;
+        };
+        let cfg = centered_config();
+        let (w, h) = (240u32, 120u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        rasterize_text_rgba(&font, &cfg, "H", w, h, &mut rgba);
+
+        // The flat bottom of `H` sits on the baseline.
+        let baseline_row = (0..h)
+            .rev()
+            .find(|&y| {
+                (0..w).any(|x| rgba[((y * w + x) * 4 + 3) as usize] > 0)
+            })
+            .expect("H left ink") as f32
+            + 1.0;
+        let ascent = font
+            .horizontal_line_metrics(cfg.point_size * WE_TEXT_PX_PER_PT)
+            .expect("font line metrics")
+            .ascent;
+        let wanted = h as f32 * 0.5 + ascent * 0.5;
+        assert!(
+            (baseline_row - wanted).abs() <= 2.0,
+            "baseline row {baseline_row} should sit near {wanted} (middle + half ascender)"
+        );
+    }
+
+    #[test]
+    fn system_font_references_name_a_family_and_pick_its_plain_face() {
+        assert_eq!(system_font_family("systemfont_segoeui"), Some("segoeui"));
+        assert_eq!(system_font_family("SystemFont_Segoe UI"), Some("Segoe UI"));
+        assert_eq!(system_font_family("fonts/RobotoMono-Regular.ttf"), None);
+        assert_eq!(system_font_family("systemfont_"), None);
+
+        let entries = [
+            ("Segoe UI Bold (TrueType)", "segoeuib.ttf"),
+            ("Segoe UI (TrueType)", "segoeui.ttf"),
+            ("Consolas Bold (TrueType)", "consolab.ttf"),
+            ("Consolas (TrueType)", "consola.ttf"),
+            ("Courier New Bold (TrueType)", "courbd.ttf"),
+        ];
+        assert_eq!(match_system_font("segoeui", &entries), Some("segoeui.ttf"));
+        assert_eq!(match_system_font("Segoe UI", &entries), Some("segoeui.ttf"));
+        assert_eq!(match_system_font("consolas", &entries), Some("consola.ttf"));
+        assert_eq!(match_system_font("courier new", &entries), Some("courbd.ttf"));
+        assert_eq!(match_system_font("comic sans", &entries), None);
+    }
+
+    #[test]
+    fn system_font_reference_loads_the_family_from_windows() {
+        let bytes =
+            load_windows_system_font("consolas").expect("Consolas in the Windows font registry");
+        let font = Font::from_bytes(bytes, FontSettings::default()).expect("registry font parses");
+        assert!(font.horizontal_line_metrics(32.0).is_some());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
