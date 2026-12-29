@@ -5942,6 +5942,7 @@ impl SceneRenderer {
     }
 
     /// Encodes and submits one full scene frame (including all multi-pass effect graphs) into `target_view`.
+    /// Returns the device submission of the frame, for [`SceneMonitorSurface`] to pace the next one.
     pub fn render_to_view(
         &self,
         gpu: &GpuContext,
@@ -5950,7 +5951,7 @@ impl SceneRenderer {
         viewport_height: u32,
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         self.step_layer_timelines(time_sec);
         let frametime = match self.last_time_sec.replace(Some(time_sec)) {
             Some(prev) => (time_sec - prev).clamp(1.0 / 240.0, 0.1),
@@ -5968,8 +5969,9 @@ impl SceneRenderer {
         });
         let size = (viewport_width, viewport_height);
         let pointers = self.step_pointer(cursor_norm, 0);
-        self.paint(gpu, target_view, size, pointers, true);
+        let submission = self.paint(gpu, target_view, size, pointers, true);
         self.lead_view.set(Some(self.view_key(size, pointers)));
+        submission
     }
 
     /// Shows the frame last advanced by [`Self::render_to_view`] on one more output, without
@@ -5987,15 +5989,15 @@ impl SceneRenderer {
         viewport_height: u32,
         cursor_norm: Option<(f32, f32)>,
         output: usize,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let size = (viewport_width, viewport_height);
         let pointers = self.step_pointer(cursor_norm, output);
         if self.lead_view.get() == Some(self.view_key(size, pointers))
             && copy_frame(gpu, lead_view.texture(), target_view.texture())
         {
-            return;
+            return None;
         }
-        self.paint(gpu, target_view, size, pointers, false);
+        self.paint(gpu, target_view, size, pointers, false)
     }
 
     /// Records where the cursor is on `output` and returns its current and previous position.
@@ -6022,7 +6024,7 @@ impl SceneRenderer {
     }
 
     /// Paints the current frame on one output. Scripts, video and scripted constants step only
-    /// when `advancing`.
+    /// when `advancing`. Returns the device submission of the encoded frame.
     fn paint(
         &self,
         gpu: &GpuContext,
@@ -6030,7 +6032,7 @@ impl SceneRenderer {
         (viewport_width, viewport_height): (u32, u32),
         [cur_ptr, prev_ptr]: [[f32; 2]; 2],
         advancing: bool,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let FrameClock {
             time_sec,
             frametime,
@@ -8057,7 +8059,7 @@ impl SceneRenderer {
         }
 
         self.uniforms.upload(gpu.queue());
-        gpu.queue().submit(Some(encoder.finish()));
+        gpu.queue().submit(Some(encoder.finish()))
     }
 
     /// Collects the pass's scripted constants, running their scripts only when the frame advances.
@@ -8102,7 +8104,7 @@ impl SceneRenderer {
         let target = create_offscreen_target(gpu, w, h, usage);
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.render_to_view(gpu, &view, w, h, time_sec, cursor_norm);
+        let _ = self.render_to_view(gpu, &view, w, h, time_sec, cursor_norm);
         read_back_rgba(gpu, &target)
     }
 
@@ -8139,9 +8141,45 @@ enum SceneSurfaceInner {
     D3d11Blt(crate::d3d11_blt::D3d11BltSurface),
 }
 
+/// How many frames one output may still be running on the device before the next one waits.
+/// Every frame holds its upload memory until its submission finishes, so a slow GPU would
+/// otherwise let that memory pile up; two keep a heavy scene from stalling on the wait.
+const FRAMES_IN_FLIGHT: usize = 2;
+
+/// Submissions one output has handed to the device and not yet seen finish, oldest first.
+struct InFlightFrames<T> {
+    queued: std::collections::VecDeque<T>,
+    limit: usize,
+}
+
+impl<T> InFlightFrames<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            queued: std::collections::VecDeque::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Makes room for the next frame. Returns the oldest unfinished submission when the queue
+    /// is already full, so the caller can wait for it before encoding.
+    fn slot(&mut self) -> Option<T> {
+        if self.queued.len() >= self.limit {
+            self.queued.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Records the submission of the frame just encoded.
+    fn record(&mut self, index: T) {
+        self.queued.push_back(index);
+    }
+}
+
 /// Manages one monitor's presentation surface configured for `Unorm` WE scene rendering.
 pub struct SceneMonitorSurface {
     inner: SceneSurfaceInner,
+    in_flight: RefCell<InFlightFrames<wgpu::SubmissionIndex>>,
 }
 
 /// A swapchain image waiting to be painted and presented.
@@ -8172,6 +8210,7 @@ impl SceneMonitorSurface {
         surface.configure(gpu.device(), &config);
         Ok(Self {
             inner: SceneSurfaceInner::Wgpu { surface, config },
+            in_flight: RefCell::new(InFlightFrames::new(FRAMES_IN_FLIGHT)),
         })
     }
 
@@ -8187,6 +8226,7 @@ impl SceneMonitorSurface {
         let blt = crate::d3d11_blt::D3d11BltSurface::new(gpu, hwnd_isize, width, height)?;
         Ok(Self {
             inner: SceneSurfaceInner::D3d11Blt(blt),
+            in_flight: RefCell::new(InFlightFrames::new(FRAMES_IN_FLIGHT)),
         })
     }
 
@@ -8247,7 +8287,8 @@ impl SceneMonitorSurface {
                         continue;
                     };
                     if let Some((_, shown)) = &lead {
-                        renderer.repeat_to_view(
+                        monitor.wait_for_frame_slot(gpu);
+                        let submission = renderer.repeat_to_view(
                             gpu,
                             &shown.view,
                             &frame.view,
@@ -8256,9 +8297,13 @@ impl SceneMonitorSurface {
                             cursor,
                             output,
                         );
+                        monitor.record_frame_submission(submission);
                         monitor.present(gpu, frame);
                     } else {
-                        renderer.render_to_view(gpu, &frame.view, width, height, time_sec, cursor);
+                        monitor.wait_for_frame_slot(gpu);
+                        let submission =
+                            renderer.render_to_view(gpu, &frame.view, width, height, time_sec, cursor);
+                        monitor.record_frame_submission(submission);
                         // Presented last: its pixels can only be copied until then.
                         lead = Some((monitor, frame));
                     }
@@ -8391,6 +8436,25 @@ impl SceneMonitorSurface {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Waits for this output's oldest unfinished frame when the device already holds the most
+    /// frames it may. Called before the next frame is encoded, not after it is submitted.
+    fn wait_for_frame_slot(&self, gpu: &GpuContext) {
+        let stale = self.in_flight.borrow_mut().slot();
+        if let Some(index) = stale {
+            let _ = gpu.device().poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
+        }
+    }
+
+    /// Remembers the submission of the frame just encoded for this output.
+    fn record_frame_submission(&self, submission: Option<wgpu::SubmissionIndex>) {
+        if let Some(index) = submission {
+            self.in_flight.borrow_mut().record(index);
         }
     }
 
@@ -12862,6 +12926,18 @@ fn dynamic_to_vec3(dv: &DynamicValue, user_props: &BTreeMap<String, Value>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_in_flight_wait_once_the_limit_is_reached() {
+        let mut frames = InFlightFrames::new(FRAMES_IN_FLIGHT);
+        assert_eq!(frames.slot(), None);
+        frames.record(7u32);
+        assert_eq!(frames.slot(), None, "two frames may run at once");
+        frames.record(8);
+        assert_eq!(frames.slot(), Some(7), "the oldest frame is the one to wait for");
+        frames.record(9);
+        assert_eq!(frames.slot(), Some(8));
+    }
     use crate::compare::compare_rgba_images;
     use crate::context::GpuContextConfig;
     use frame_pkg::{PkgArchive, build_synthetic_pkg, build_synthetic_tex_v3};
@@ -13876,7 +13952,8 @@ void main() {
             for (output, texture) in [&copied, &repainted, &smaller].into_iter().enumerate() {
                 let size = texture.width();
                 let target = view(texture);
-                renderer.repeat_to_view(&gpu, &lead_view, &target, size, size, None, output + 1);
+                let _ =
+                    renderer.repeat_to_view(&gpu, &lead_view, &target, size, size, None, output + 1);
             }
             let expected = read_back_rgba(&gpu, &lead).unwrap();
             let square = frame * 16 - 8;
