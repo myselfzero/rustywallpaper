@@ -203,9 +203,9 @@ fn tick_cost(gpu: &GpuContext, scene_json: &str, outputs: usize) -> f64 {
         let start = Instant::now();
         for (output, view) in views.iter().enumerate() {
             if output == 0 {
-                renderer.render_to_view(gpu, view, VIEW_W, VIEW_H, time, None);
+                let _ = renderer.render_to_view(gpu, view, VIEW_W, VIEW_H, time, None);
             } else {
-                renderer.repeat_to_view(gpu, &views[0], view, VIEW_W, VIEW_H, None, output);
+                let _ = renderer.repeat_to_view(gpu, &views[0], view, VIEW_W, VIEW_H, None, output);
             }
         }
         let spent = start.elapsed();

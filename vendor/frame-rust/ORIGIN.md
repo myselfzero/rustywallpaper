@@ -26,6 +26,10 @@ except where this repo had its own edits:
   (first baseline half an ascender below the middle) and resolves
   `systemfont_<family>` font references through the Windows font registry
   (`Win32_System_Registry` feature on the existing `windows` 0.101 dep).
+- `render/src/scene_renderer.rs` paces each monitor surface: at most
+  `FRAMES_IN_FLIGHT` (2) frames may still run on the device before the next
+  one waits for the oldest. `render_to_view`, `repeat_to_view` and `paint`
+  return the `wgpu::SubmissionIndex` for that bookkeeping.
 - `render/src/particles.rs` carries the 2.5.0 behaviour (rope renderer,
   control-point emitters, vortex v2, turbulent spawn parameters, cursor-less
   hints) on top of our typed operator / spawn-initializer plan. Trail stretch
