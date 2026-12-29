@@ -28,7 +28,10 @@ except where this repo had its own edits:
   (`Win32_System_Registry` feature on the existing `windows` 0.101 dep).
 - `render/src/particles.rs` carries the 2.5.0 behaviour (rope renderer,
   control-point emitters, vortex v2, turbulent spawn parameters, cursor-less
-  hints) on top of our typed operator / spawn-initializer plan.
+  hints) on top of our typed operator / spawn-initializer plan. Trail stretch
+  (`spritetrail_stretch`): length default 0.05, cap 10, no floor, nothing drawn
+  while still. `sizerandom` starts at 0 and `turbulentvelocityrandom` at 100-250;
+  `sizechange` applies the object's size override once more.
 - `render/src/puppet.rs` keeps our bone-physics step inside the 2.5.0
   world-pose stage.
 - `pkg/src/mdl.rs` reads every clip of an `MDLA0007` section: each clip

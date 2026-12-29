@@ -2388,9 +2388,11 @@ impl ParticleLayer {
                         // shares the same `in_ParticleSize = size * 0.5` basis as `Sprite`, stretching
                         // along the effective velocity (`raw_speed * speed_mult * length * tex_aspect`).
                         let eff_speed = raw_speed * self.speed_mult.max(0.0);
-                        let up_scale = (eff_speed * length)
-                            .min(max_length)
-                            .max(min_length.max(1.0));
+                        let up_scale = spritetrail_stretch(eff_speed, length, min_length, max_length);
+                        if up_scale <= 0.0 {
+                            // A trail that does not move is not drawn.
+                            continue;
+                        }
                         (
                             dx,
                             dy,
@@ -2710,7 +2712,7 @@ impl ParticleLayer {
             ParticleOp::SizeChange { t0, t1, v0, v1 } => {
                 for p in particles {
                     let k = ((p.life_frac - t0) / (t1 - t0)).clamp(0.0, 1.0);
-                    p.size *= v0 + (v1 - v0) * k;
+                    p.size *= sizechange_multiplier(v0, v1, k, self.size_mult);
                 }
             }
             ParticleOp::ColorChange { t0, t1, c0, c1 } => {
@@ -3163,7 +3165,8 @@ fn parse_initializers(entries: &[ParticleEntry]) -> Vec<SpawnInit> {
                     SpawnInit::Lifetime { lo, hi, exp }
                 }
                 "sizerandom" => {
-                    let lo = init.get_f32("min").unwrap_or(20.0);
+                    // Wallpaper Engine starts `sizerandom` at 0 when it has no `min`.
+                    let lo = init.get_f32("min").unwrap_or(0.0);
                     let hi = init.get_f32("max").unwrap_or(lo);
                     SpawnInit::Size { lo, hi, exp }
                 }
@@ -3196,8 +3199,9 @@ fn parse_initializers(entries: &[ParticleEntry]) -> Vec<SpawnInit> {
                     SpawnInit::Velocity { lo, hi, exp }
                 }
                 "turbulentvelocityrandom" => {
-                    let lo = init.get_f32("speedmin").unwrap_or(20.0);
-                    let hi = init.get_f32("speedmax").unwrap_or(lo);
+                    // Wallpaper Engine starts these at 100 to 250 when the scene leaves them out.
+                    let lo = init.get_f32("speedmin").unwrap_or(100.0);
+                    let hi = init.get_f32("speedmax").unwrap_or(250.0);
                     let phase_min = init.get_f32("phasemin").unwrap_or(0.0);
                     SpawnInit::TurbulentVelocity {
                         lo,
@@ -3347,9 +3351,10 @@ fn parse_operators(entries: &[ParticleEntry]) -> Vec<ParticleOp> {
 fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
         if r.name.eq_ignore_ascii_case("spritetrail") {
-            let length = r.get_f32("length").unwrap_or(0.01).max(0.0001);
+            // Wallpaper Engine uses 0.05 when `length` is left out and caps the stretch at 10.
+            let length = r.get_f32("length").unwrap_or(0.05).max(0.0001);
             let min_length = r.get_f32("minlength").unwrap_or(0.0).max(0.0);
-            let max_length = r.get_f32("maxlength").unwrap_or(100.0).max(1.0);
+            let max_length = r.get_f32("maxlength").unwrap_or(10.0).max(1.0);
             return RendererKind::SpriteTrail {
                 length,
                 min_length,
@@ -3371,6 +3376,24 @@ fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
         }
     }
     RendererKind::Sprite
+}
+
+/// Length multiplier of one `spritetrail` quad along its velocity: the effective speed times
+/// `length`, between `min_length` and `max_length`. A trail that does not move gives `0.0` so
+/// the caller leaves it out, as Wallpaper Engine does.
+fn spritetrail_stretch(eff_speed: f32, length: f32, min_length: f32, max_length: f32) -> f32 {
+    let stretch = eff_speed * length;
+    if stretch <= 1e-4 {
+        return 0.0;
+    }
+    stretch.clamp(min_length.min(max_length), max_length)
+}
+
+/// Multiplier a `sizechange` operator step gives a particle at interpolation `k`. Wallpaper
+/// Engine applies the object's size override once more inside this operator (measured), so it
+/// belongs in the multiplier.
+fn sizechange_multiplier(v0: f32, v1: f32, k: f32, size_mult: f32) -> f32 {
+    (v0 + (v1 - v0) * k) * size_mult
 }
 
 fn sprite_frame_to_uv_rect(frame: &TexSpriteFrame, tex_w: f32, tex_h: f32) -> [f32; 4] {
@@ -3636,5 +3659,59 @@ mod tests {
             }
             other => panic!("expected RopeTrail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn spritetrail_stretch_follows_speed_with_no_floor_and_is_none_when_still() {
+        assert_eq!(spritetrail_stretch(0.0, 0.05, 0.0, 10.0), 0.0);
+        assert_eq!(spritetrail_stretch(5.0, 0.05, 0.0, 10.0), 0.25);
+        assert_eq!(spritetrail_stretch(400.0, 0.05, 0.0, 10.0), 10.0);
+        assert_eq!(spritetrail_stretch(20.0, 0.05, 0.5, 10.0), 1.0);
+
+        let entry: ParticleEntry = serde_json::from_str(r#"{"name":"spritetrail"}"#).unwrap();
+        match parse_renderer(&[entry]) {
+            RendererKind::SpriteTrail {
+                length, max_length, ..
+            } => {
+                assert!((length - 0.05).abs() < 1e-5, "length default is 0.05");
+                assert!((max_length - 10.0).abs() < 1e-5, "stretch is capped at 10");
+            }
+            other => panic!("expected SpriteTrail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn random_initializers_start_at_wallpaper_engine_defaults() {
+        let entries = |json: &str| serde_json::from_str::<Vec<ParticleEntry>>(json).unwrap();
+        let inits = parse_initializers(&entries(
+            r#"[
+                {"name":"sizerandom","max":30},
+                {"name":"turbulentvelocityrandom"}
+            ]"#,
+        ));
+        assert!(matches!(
+            inits[0],
+            SpawnInit::Size {
+                lo: 0.0,
+                hi: 30.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            inits[1],
+            SpawnInit::TurbulentVelocity {
+                lo: 100.0,
+                hi: 250.0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sizechange_applies_the_object_size_override_once_more() {
+        // Midway through a 1 -> 0 change the operator gives 0.5; the object's size override of 2
+        // multiplies that again, which is what Wallpaper Engine does.
+        assert!((sizechange_multiplier(1.0, 0.0, 0.5, 2.0) - 1.0).abs() < 1e-6);
+        assert!((sizechange_multiplier(1.0, 0.0, 0.5, 1.0) - 0.5).abs() < 1e-6);
     }
 }
