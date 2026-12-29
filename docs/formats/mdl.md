@@ -111,7 +111,7 @@ Immediately following `bones`:
 
 ## 4. `MDLA####` — Animation Section
 
-Observed version: `MDLA0005`.
+Observed versions: `MDLA0005`, `MDLA0006`, `MDLA0007`.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -142,6 +142,17 @@ Observed version: `MDLA0005`.
     - `byte_len: u32` (multiple of `4` bytes)
     - `values: Vec<f32>`
 12. **Clip trailer (`MDLA0005`)**: 30 trailing bytes (observed all-zero on `MDLA0005`) separating consecutive clips (and preceding `section_end_offset` after the last clip).
+
+### 4.2 Clip tails in newer sections (`MDLA0006`, `MDLA0007`)
+
+`MDLA0006` replaces the 30-byte trailer with a variable-length tail stored after the extra tracks of every clip:
+
+1. `has_alpha: u8`. When non-zero, `bone_track_count` per-bone alpha tracks follow, each `(unknown: u32, byte_len: u32, values: [f32; byte_len / 4])`.
+2. `has_morph: u8`. When non-zero, `morph_count: u32` follows with `(hash: u32, unknown: u32, byte_len: u32, bytes: [u8; byte_len])` records.
+3. A 24-byte reserved block and `has_extra_bone_block: u8`. When non-zero, `bone_track_count` tracks follow, each `(unknown: u32, byte_len: u32, bytes: [u8; byte_len])`.
+4. A 4-byte clip tail.
+
+`MDLA0007` stores one more 32-bit value after each clip's tail. A reader has to skip it before reading the next clip's header, otherwise only the first clip of the section is readable.
 
 ---
 

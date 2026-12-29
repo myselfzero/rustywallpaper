@@ -801,6 +801,13 @@ fn parse_mdla_section(r: &mut BinReader<'_>) -> Result<Vec<MdlAnimation>> {
             let _clip_trailer = r.read_exact(30, "MDLA0005 clip trailer")?;
         }
 
+        if mdla_version >= 7 && section_end >= r.position() + 4 {
+            // `MDLA0007` clips carry one more value after the MDLA0006 tail. Without
+            // skipping it, the next clip's header is read from the middle of this value
+            // and the whole section fails to parse (#243).
+            let _clip_value = r.read_u32("MDLA0007 clip value")?;
+        }
+
         animations.push(MdlAnimation {
             id,
             name,
@@ -1413,5 +1420,75 @@ mod tests {
         assert_eq!(parsed.attachments[1].name, "head");
         assert!((parsed.attachments[1].local_matrix[12] - (-32.5)).abs() < 1e-5);
         assert!((parsed.attachments[1].local_matrix[13] - 116.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_every_mdla0007_clip_past_the_per_clip_trailing_value() {
+        let mut out = build_synthetic_puppet_mdl(
+            "materials/test.json",
+            &[MdlVertex {
+                position: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                tex_coord: [0.0, 0.0],
+                tex_coord_extra: [0.0, 0.0],
+                blend_indices: [0; 4],
+                blend_weights: [1.0, 0.0, 0.0, 0.0],
+            }],
+            &[0, 0, 0],
+            &[(
+                -1,
+                translation_mat4(0.0, 0.0, 0.0),
+                translation_mat4(0.0, 0.0, 0.0),
+            )],
+            &[],
+        );
+        out.pop();
+        out.extend_from_slice(b"MDLA0007\0");
+        let end_patch = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes()); // section_end_offset placeholder
+        out.extend_from_slice(&2u32.to_le_bytes()); // 2 clips
+
+        for (clip_id, name) in [(101u32, "dance"), (202u32, "idle")] {
+            out.extend_from_slice(&clip_id.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // unk0
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(b"loop\0");
+            out.extend_from_slice(&30.0f32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // frame_count = 1
+            out.extend_from_slice(&0u32.to_le_bytes()); // unk1
+            out.extend_from_slice(&1u32.to_le_bytes()); // bone_track_count = 1
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&72u32.to_le_bytes());
+            for kf in [
+                [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                [5.0, 0.0, 0.0, 0.0, 0.0, 0.2, 1.0, 1.0, 1.0],
+            ] {
+                for f in kf {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&0u32.to_le_bytes()); // extra_track_count = 0
+            out.push(0); // has_alpha
+            out.push(0); // has_morph
+            out.extend_from_slice(&[0u8; 24]); // reserved block
+            out.push(0); // has_extra_bone_block
+            out.extend_from_slice(&0u32.to_le_bytes()); // MDLA0006 clip tail
+            out.extend_from_slice(&0u32.to_le_bytes()); // MDLA0007 value after the clip
+        }
+
+        let sec_end = out.len() as u32;
+        out[end_patch..end_patch + 4].copy_from_slice(&sec_end.to_le_bytes());
+        out.push(0);
+
+        let parsed = MdlFile::from_bytes(&out).expect("parse MDLA0007 clips");
+        assert_eq!(parsed.animations.len(), 2);
+        assert_eq!(parsed.animations[0].id, 101);
+        assert_eq!(parsed.animations[0].name, "dance");
+        assert_eq!(parsed.animations[1].id, 202);
+        assert_eq!(parsed.animations[1].name, "idle");
+        assert_eq!(parsed.animations[1].bone_tracks.len(), 1);
+        assert_eq!(parsed.animations[1].bone_tracks[0].len(), 2);
     }
 }
