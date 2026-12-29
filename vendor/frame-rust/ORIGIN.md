@@ -25,6 +25,8 @@ except where this repo had its own edits:
   hints) on top of our typed operator / spawn-initializer plan.
 - `render/src/puppet.rs` keeps our bone-physics step inside the 2.5.0
   world-pose stage.
+- `pkg/src/mdl.rs` reads every clip of an `MDLA0007` section: each clip
+  carries one extra 32-bit value after its tail (see `docs/formats/mdl.md`).
 - `audio/src/sound.rs` loops by re-decoding instead of `repeat_infinite`,
   on top of the 2.5.0 track cycle.
 
