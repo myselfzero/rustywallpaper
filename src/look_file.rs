@@ -382,18 +382,30 @@ pub fn fallback(
         Some("light") => "light",
         Some("dark") => "dark",
         Some("black") => "black",
-        _ => {
-            if system_dark {
-                "dark"
-            } else {
-                "light"
+        Some("glass") => "glass",
+        _ => match settings.theme.trim().to_ascii_lowercase().as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            "glass" => "glass",
+            _ => {
+                if system_dark {
+                    "dark"
+                } else {
+                    "light"
+                }
             }
-        }
+        },
     };
     let accent_base = parse_hex(&settings.accent_color);
     let black = theme == "black";
     let (dark, mut p) = build_palette(theme, accent_base);
-    let (material, _) = material_for("mica", build);
+    // `glass` is the HyperGlass look: the dark palette over the blur, with the fallback
+    // material Acrylic when HyperGlass cannot attach.
+    let (material, glass) = if theme == "glass" {
+        material_for("glass", build)
+    } else {
+        material_for("mica", build)
+    };
     let ground = if black {
         0x000000
     } else if dark {
@@ -410,7 +422,7 @@ pub fn fallback(
         dark,
         accent_base: accent_base.unwrap_or(if dark { 0x2DD4BF } else { 0x0F766E }),
         hg: DEFAULT_HG,
-        glass: false,
+        glass,
         material,
         palette: p,
         font_family: (!settings.font_family.trim().is_empty()).then(|| settings.font_family.clone()),
@@ -454,6 +466,11 @@ impl Watch {
     pub fn new(path: Option<PathBuf>) -> Self {
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
         Self { path, text }
+    }
+
+    /// True while a RustyFiles look file exists above this program and supplies the look.
+    pub fn follows_file(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| p.exists())
     }
 
     /// Reads the file again; returns the new text (`None` = gone or unreadable) only when it
@@ -633,5 +650,28 @@ mod tests {
         assert_eq!(light.palette.window_bg.a, 1.0);
         let forced = fallback(Some("dark"), false, &s, 19045);
         assert!(forced.dark);
+    }
+
+    #[test]
+    fn the_studio_theme_setting_picks_dark_light_or_glass() {
+        let mut s = Settings::default();
+        // The default setting is `system`: Windows' light/dark decides, as before.
+        assert!(fallback(None, true, &s, 26100).dark);
+        assert!(!fallback(None, false, &s, 26100).dark);
+        // An explicit setting wins over Windows, and --theme still wins over the setting.
+        s.theme = "light".into();
+        assert!(!fallback(None, true, &s, 26100).dark);
+        assert!(fallback(Some("dark"), true, &s, 26100).dark);
+        s.theme = "dark".into();
+        assert!(fallback(None, false, &s, 26100).dark);
+        // Glass: the dark palette over HyperGlass, Acrylic as the fallback material.
+        s.theme = "glass".into();
+        let r = fallback(None, false, &s, 26100);
+        assert!(r.glass);
+        assert!(r.dark);
+        assert_eq!(r.material, WindowBackgroundAppearance::Blurred);
+        assert_eq!(r.hg, DEFAULT_HG);
+        let w10 = fallback(None, false, &s, 19045);
+        assert!(w10.glass, "HyperGlass still attaches on Windows 10 over Acrylic");
     }
 }

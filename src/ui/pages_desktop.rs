@@ -25,6 +25,7 @@ impl Studio {
 
     /// Unbiased (Mica) delegate; see the doc on the `wgt_` helper.
     pub(crate) fn desk_button(
+        &self,
         p: &Palette,
         id: impl Into<ElementId>,
         label: String,
@@ -32,7 +33,7 @@ impl Studio {
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        Self::pref_button(p, id, label, on, cx, pick)
+        self.pref_button(p, id, label, on, cx, pick)
     }
 
     /// One labelled slider row: caption + value, slider beneath.

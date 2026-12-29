@@ -224,6 +224,29 @@ pub(crate) fn page_index(id: &str) -> Option<usize> {
     PAGES.iter().position(|p| p.id == id)
 }
 
+/// Index in a category pane's scroll children of one card. The pane shows the
+/// category heading at 0, then each page of the category as a fold section: its
+/// header row, and its cards only while the page is open. `page` must be open
+/// for the index to point at its card (a search jump opens the page first).
+pub(crate) fn body_index(
+    cat: usize,
+    page: usize,
+    card: usize,
+    collapsed: impl Fn(&str) -> bool,
+) -> usize {
+    let mut index = 1; // the category heading
+    for (pi, pg) in PAGES.iter().enumerate().filter(|(_, pg)| pg.cat == cat) {
+        index += 1; // the page's header row
+        if pi == page {
+            return index + card;
+        }
+        if !collapsed(pg.id) {
+            index += pg.cards.len();
+        }
+    }
+    index
+}
+
 /// A search hit: the page and the card on it, both indices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Hit {
@@ -350,5 +373,21 @@ mod tests {
             if s == "Wallpaper audio" { "Son du fond d'écran".to_string() } else { s.to_string() }
         });
         assert!(hits.contains(&Hit { page: 4, card: 0 }), "{hits:?}");
+    }
+
+    #[test]
+    fn a_search_jump_index_follows_the_open_sections() {
+        // Advanced settings (4): Startup, Updates, Diagnostics, Backup.
+        let updates = page_index("updates").unwrap();
+        let diagnostics = page_index("diagnostics").unwrap();
+        let all_open = |_: &str| false;
+        // heading, Startup (header + card), Updates header, Updates card
+        assert_eq!(body_index(4, updates, 0, all_open), 4);
+        // heading, Startup (h, c), Updates (h, c), Diagnostics (h, card 0..2)
+        assert_eq!(body_index(4, diagnostics, 2, all_open), 8);
+        // A folded Startup drops its card from the count.
+        let startup_folded = |id: &str| id == "startup";
+        assert_eq!(body_index(4, updates, 0, startup_folded), 3);
+        assert_eq!(body_index(4, diagnostics, 0, startup_folded), 5);
     }
 }

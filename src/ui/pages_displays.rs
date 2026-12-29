@@ -458,7 +458,7 @@ impl Studio {
                                 .text_color(p.text_secondary)
                                 .child(crate::i18n::t(kind)),
                         )
-                        .child(Self::pref_button(
+                        .child(self.pref_button(
                             &p,
                             format!("disp-fit-{idx}"),
                             crate::i18n::tf("Fit: {fit_title}", &[("fit_title", format!("{}", fit_title))]),
@@ -482,7 +482,7 @@ impl Studio {
                                 }
                             },
                         ))
-                        .child(Self::pref_button(
+                        .child(self.pref_button(
                             &p,
                             format!("disp-prev-{idx}"),
                             "‹".into(),
@@ -493,7 +493,7 @@ impl Studio {
                                 move |this, cx| step(this, &n, -1, cx)
                             },
                         ))
-                        .child(Self::pref_button(
+                        .child(self.pref_button(
                             &p,
                             format!("disp-next-{idx}"),
                             "›".into(),
@@ -504,7 +504,7 @@ impl Studio {
                                 move |this, cx| step(this, &n, 1, cx)
                             },
                         ))
-                        .child(Self::pref_button(
+                        .child(self.pref_button(
                             &p,
                             format!("disp-clear-{idx}"),
                             if assigned { crate::i18n::t("Shared").into() } else { "–".into() },
@@ -730,7 +730,7 @@ impl Studio {
                                                     .gap_2()
                                                     .items_center()
                                                     .justify_center()
-                                                    .child(Self::card_button(
+                                                    .child(self.card_button(
                                                         &p,
                                                         "disp-apply-selected",
                                                         crate::i18n::t("Apply selected wallpaper").into(),
