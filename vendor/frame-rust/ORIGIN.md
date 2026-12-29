@@ -20,6 +20,8 @@ except where this repo had its own edits:
   MDAT puppet attachments, texture resolution uniforms, parallax cursor — are
   not in yet. The rest of the 2.5.0 renderer files are present and compile
   against it, with the few compatibility edits that took.
+- `render/src/scene_renderer.rs` draws a 3D model's solid submeshes before
+  its see-through ones (each group keeps the model's load order).
 - `render/src/particles.rs` carries the 2.5.0 behaviour (rope renderer,
   control-point emitters, vortex v2, turbulent spawn parameters, cursor-less
   hints) on top of our typed operator / spawn-initializer plan.
