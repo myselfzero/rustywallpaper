@@ -84,6 +84,17 @@ pub const PAGE_DISPLAYS: i32 = 5;
 pub const PAGE_PERFORMANCE: i32 = 6;
 pub const PAGE_STORE: i32 = 7;
 pub const PAGE_WORKSHOP: i32 = 8;
+
+/// A remembered page id, or the wallpaper page for an id this build no
+/// longer has (an old settings file, a scratch value).
+pub fn saved_page(p: i32) -> i32 {
+    match p {
+        PAGE_WALLPAPER | PAGE_PLAYLISTS | PAGE_PREFERENCES | PAGE_WIDGETS | PAGE_DISPLAYS
+        | PAGE_PERFORMANCE | PAGE_STORE | PAGE_WORKSHOP => p,
+        _ => PAGE_WALLPAPER,
+    }
+}
+
 pub const INSPECTOR_TAB_PLAYBACK: i32 = 0;
 pub const INSPECTOR_TAB_ADJUST: i32 = 1;
 pub const DESKTOP_TAB_TASKBAR: i32 = 0;
@@ -924,5 +935,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_remembered_page_falls_back_when_the_id_is_gone() {
+        use super::{saved_page, PAGE_PREFERENCES, PAGE_WORKSHOP};
+        assert_eq!(saved_page(PAGE_PREFERENCES), PAGE_PREFERENCES);
+        assert_eq!(saved_page(PAGE_WORKSHOP), PAGE_WORKSHOP);
+        // Desktop (3) and a negative scratch value are not remembered pages.
+        assert_eq!(saved_page(3), super::PAGE_WALLPAPER);
+        assert_eq!(saved_page(-1), super::PAGE_WALLPAPER);
     }
 }

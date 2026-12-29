@@ -327,6 +327,7 @@ impl Studio {
                 .text_color(p.text)
                 .hover(|s| s.bg(p.pressed))
         };
+        let btn = btn.focus_visible(|s| s.border_1().border_color(Hsla { a: 0.85, ..p.accent }));
         self.pressable(btn, &id, cx)
     }
 }
@@ -362,6 +363,7 @@ impl Studio {
             .justify_center()
             .text_sm()
             .cursor_pointer()
+            .tab_index(0)
             .child(div().min_w_0().truncate().child(crate::i18n::t(&label).to_string()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| pick(this, cx)));
         btn = if p.liquid {
@@ -384,6 +386,7 @@ impl Studio {
                 // only read as flicker. Idle segments hover normally.
                 .when(!on, |d| d.hover(|s| s.bg(p.tile_hover)))
         };
+        let btn = btn.focus_visible(|s| s.border_1().border_color(Hsla { a: 0.85, ..p.accent }));
         self.pressable(btn, &id, cx)
     }
 

@@ -2471,6 +2471,7 @@ impl Studio {
                 body.push(
                     h_flex()
                         .id(("pref-page-head", pi))
+                        .group("pref-fold")
                         .w_full()
                         .gap_3()
                         .items_center()
@@ -2511,11 +2512,20 @@ impl Studio {
                                         .child(crate::i18n::t(page.blurb).to_string()),
                                 ),
                         )
-                        .child(glyph(
-                            if open { '\u{E70D}' } else { '\u{E76C}' },
-                            12.,
-                            p.text_secondary,
-                        ))
+                        // The chevron picks up the accent while the row is under the
+                        // pointer, so a fold header reads as one control, not a label
+                        // with a glyph beside it.
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(crate::ui_font::icon_family())
+                                .text_size(px(12.))
+                                .text_color(p.text_secondary)
+                                .group_hover("pref-fold", |s| s.text_color(p.accent))
+                                .child((if open { '\u{E70D}' } else { '\u{E76C}' }).to_string()),
+                        )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             if let Some(pos) = this
                                 .settings

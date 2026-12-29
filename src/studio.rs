@@ -455,6 +455,8 @@ pub(crate) struct Studio {
     pub(crate) widget_send_pending: bool,
     /// Apply shimmer/pending feedback: the id of the command in flight.
     pub(crate) busy: Option<&'static str>,
+    /// A background library scan is running (the library row shows it).
+    pub(crate) scanning: bool,
     /// Lighten progress: percent while a lighter copy is encoding, `None` idle.
     pub(crate) light_pct: Option<u32>,
     /// The encode's progress counter; the ticker copies it into light_pct.
@@ -838,6 +840,7 @@ impl Studio {
             .detach();
         }
         let mut settings0 = load_settings();
+        let saved_last_page = layout::saved_page(settings0.last_page);
         // the app icon the windows and tray wear from the first frame
         crate::brand::apply_settings(&settings0);
         crate::app_icon::refresh_all();
@@ -1463,11 +1466,12 @@ impl Studio {
             note: None,
             inspector_tab: layout::INSPECTOR_TAB_PLAYBACK,
             // RW_PAGE lets tests/screenshots open a page directly (0 wallpaper,
-            // 1 playlists, 2 preferences, 3 performance); unset = wallpaper.
+            // 1 playlists, 2 preferences, 3 performance); unset = the page the
+            // last session showed.
             page: std::env::var("RW_PAGE")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(layout::PAGE_WALLPAPER),
+                .unwrap_or(saved_last_page),
             search_state,
             _search_sub: search_sub,
             store_query,
@@ -1593,6 +1597,7 @@ impl Studio {
             _query_subs: query_subs,
             widget_send_pending: false,
             busy: None,
+            scanning: false,
             light_pct: None,
             light_atom: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             lighten_meta: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -3111,8 +3116,10 @@ impl Studio {
     /// Says why the engine refused a command. `note` is not drawn anywhere, so without
     /// this a refused Apply looked like a button that did nothing.
     pub(crate) fn toast_engine_error(&mut self, error: &str, cx: &mut Context<Self>) {
+        // The reason first, then where the log is: a toast that only says the
+        // engine said no leaves the user with nothing to do next.
         let text = crate::i18n::tf(
-            "{label}: {reason}",
+            "{label}: {reason}. Open log folder under Preferences, Advanced settings, Diagnostics.",
             &[
                 ("label", crate::i18n::t("Engine error").to_string()),
                 ("reason", error.to_string()),
@@ -3201,6 +3208,11 @@ impl Studio {
             self.page_anim_from = self.page;
             self.page_anim_at = StdInstant::now();
             self.page = page;
+            // The next start opens where this one was left.
+            if self.settings.last_page != page {
+                self.settings.last_page = page;
+                save_settings(&self.settings);
+            }
         }
         if page == layout::PAGE_STORE && !self.store_loaded && !self.store_loading {
             self.store_begin_search(cx);
@@ -4187,6 +4199,10 @@ impl Studio {
     /// the Wallpaper Engine connection (its toggle and the folder list): the
     /// scan walks the Steam Workshop tree and the added folders (issue #5).
     pub(crate) fn rescan_library_off_thread(&mut self, cx: &mut Context<Self>) {
+        if !self.scanning {
+            self.scanning = true;
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let videos = cx
                 .background_executor()
@@ -4194,6 +4210,7 @@ impl Studio {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.videos = videos;
+                this.scanning = false;
                 if this.selected.map(|i| i >= this.videos.len()).unwrap_or(false) {
                     this.selected = None;
                 }
@@ -5447,7 +5464,30 @@ impl Studio {
                 )
             });
         if library_empty {
-            col = col.child(self.card_button(
+            // First run: say where wallpapers come from and put the ways to get them
+            // right here — the Workshop page, the download sites, the folder itself.
+            let mut actions: Vec<AnyElement> = vec![self.card_button(
+                &p,
+                "empty-browse-workshop",
+                crate::i18n::t("Browse Workshop").into(),
+                cx,
+                |this, cx| this.goto_page(layout::PAGE_WORKSHOP, cx),
+            )];
+            for src in crate::social_links::WallpaperSources::all {
+                let url = src.url;
+                actions.push(self.card_button(
+                    &p,
+                    format!("empty-src-{}", src.name),
+                    src.name.into(),
+                    cx,
+                    move |this, cx| {
+                        Self::open_url(url);
+                        let _ = this;
+                        cx.notify();
+                    },
+                ));
+            }
+            actions.push(self.card_button(
                 &p,
                 "empty-open-library",
                 crate::i18n::t("Open library folder").into(),
@@ -5457,6 +5497,13 @@ impl Studio {
                     this.refresh(cx);
                 },
             ));
+            col = col.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_center()
+                    .children(actions),
+            );
         }
         col.into_any_element()
     }
@@ -6484,6 +6531,25 @@ impl Render for Studio {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(Input::new(&self.search_state).appearance(false).px_0()),
             )
+            .when(self.scanning, |row| {
+                // A scan runs off the UI thread; without this the library
+                // just fills in later and reads as nothing happening.
+                row.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .h(px(24.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(hover)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(crate::i18n::t("Scanning library…").to_string()),
+                )
+            })
             .child(
                 // Grid/List view toggle (WE shape), persisted studio-side.
                 div()
@@ -7039,6 +7105,36 @@ impl Render for Studio {
                     || key == "f1"
                 {
                     this.toggle_palette(window, cx);
+                } else if mods.control
+                    && !mods.shift
+                    && !mods.alt
+                    && !mods.platform
+                    && key == ","
+                {
+                    // Ctrl+, opens Preferences, as most Windows apps do.
+                    if this.page != layout::PAGE_PREFERENCES {
+                        this.goto_page(layout::PAGE_PREFERENCES, cx);
+                    }
+                } else if mods.control
+                    && !mods.shift
+                    && !mods.alt
+                    && !mods.platform
+                    && key == "f"
+                {
+                    // Ctrl+F: the search box of the page in front. Preferences has its
+                    // own; anywhere else it brings up the library search.
+                    if this.page == layout::PAGE_PREFERENCES {
+                        let handle = this.pref_query.read(cx).focus_handle(cx).clone();
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    } else {
+                        if this.page != layout::PAGE_WALLPAPER {
+                            this.goto_page(layout::PAGE_WALLPAPER, cx);
+                        }
+                        let handle = this.search_state.read(cx).focus_handle(cx).clone();
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    }
                 } else if this.palette_open {
                     match key {
                         "escape" => {
@@ -7120,6 +7216,19 @@ impl Render for Studio {
                         .unwrap_or(false)
                     {
                         this.toggle_pause(cx);
+                    }
+                } else if !typing && this.page == layout::PAGE_WALLPAPER {
+                    // Arrow keys move the library highlight; Enter plays what is
+                    // highlighted (the same two steps the header transport takes).
+                    match key {
+                        "down" | "right" => this.step_selection(1, cx),
+                        "up" | "left" => this.step_selection(-1, cx),
+                        "enter" => {
+                            if this.selected.is_some() {
+                                this.apply(cx);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }))
