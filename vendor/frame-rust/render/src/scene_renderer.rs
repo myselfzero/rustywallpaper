@@ -1874,6 +1874,8 @@ struct PreparedModel3D {
     timelines: LayerTimelines,
     scripts: LayerScripts,
     submeshes: Vec<PreparedModelSubmesh>,
+    /// Indices into `submeshes` in draw order (solid parts first, see [`model3d_submesh_draw_order`]).
+    draw_order: Vec<usize>,
 }
 
 struct DepthTarget {
@@ -3090,6 +3092,7 @@ impl SceneRenderer {
                 };
 
                 let mut submeshes = Vec::new();
+                let mut see_through_submeshes = Vec::new();
                 for (sub_idx, sub) in mdl.submeshes.iter().enumerate() {
                     if sub.submesh_kind != 0 || sub.vertices.is_empty() || sub.indices.is_empty() {
                         continue;
@@ -3205,12 +3208,16 @@ impl SceneRenderer {
                         &fallback_white,
                         &mut stats,
                     ) {
-                        Ok(pass) => submeshes.push(PreparedModelSubmesh {
-                            vertex_buffer: vb,
-                            index_buffer: ib,
-                            index_count: sub.indices.len() as u32,
-                            pass,
-                        }),
+                        Ok(pass) => {
+                            see_through_submeshes
+                                .push(model3d_blending_is_see_through(mat_pass.blending.as_deref()));
+                            submeshes.push(PreparedModelSubmesh {
+                                vertex_buffer: vb,
+                                index_buffer: ib,
+                                index_count: sub.indices.len() as u32,
+                                pass,
+                            });
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 layer = %obj.name,
@@ -3273,6 +3280,7 @@ impl SceneRenderer {
                     timelines,
                     scripts,
                     submeshes,
+                    draw_order: model3d_submesh_draw_order(&see_through_submeshes),
                 })));
                 continue;
             }
@@ -6496,7 +6504,8 @@ impl SceneRenderer {
                 let model = Mat4::mul(mirror_y, Mat4::mul(m3d.parent_transform.get(), local));
                 let normal_mat3 = model.normal_mat3_std140();
                 let world_mvp = Mat4::mul(ref_vp, model);
-                for sub in &m3d.submeshes {
+                for &sub_index in &m3d.draw_order {
+                    let sub = &m3d.submeshes[sub_index];
                     let ctx = UniformEvalContext {
                         mvp: world_mvp,
                         effect_mvp: world_mvp,
@@ -7129,7 +7138,8 @@ impl SceneRenderer {
                     let normal_mat3 = model.normal_mat3_std140();
 
                     let mut upload_submeshes = |bones_slice: Option<&[u8]>| {
-                        for sub in &m3d.submeshes {
+                        for &sub_index in &m3d.draw_order {
+                            let sub = &m3d.submeshes[sub_index];
                             pass_scripted_consts.clear();
                             self.eval_scripted_constants(
                                 &sub.pass,
@@ -10268,12 +10278,13 @@ fn compile_model3d_submesh_pass(
             operation: wgpu::BlendOperation::Add,
         },
     };
-    let blend = match blending_lc.as_str() {
-        // In Wallpaper Engine 3D materials, omitted or `"normal"` blending is OPAQUE (alpha often
-        // stores roughness/detail/specular masks such as `DETAILINALPHA=1` in `arsenal`). Only
-        // explicit `"translucent"`, `"additive"`, `"screen"`, etc. alpha-blend.
-        "normal" | "opaque" | "none" => opaque_preserve_alpha,
-        other => blend_state_from_we(Some(other)),
+    // In Wallpaper Engine 3D materials, omitted or `"normal"` blending is OPAQUE (alpha often
+    // stores roughness/detail/specular masks such as `DETAILINALPHA=1` in `arsenal`). Only
+    // explicit `"translucent"`, `"additive"`, `"screen"`, etc. alpha-blend.
+    let blend = if model3d_blending_is_see_through(mat_pass.blending.as_deref()) {
+        blend_state_from_we(Some(blending_lc.as_str()))
+    } else {
+        opaque_preserve_alpha
     };
     let depth_compare = match mat_pass.depthtest.as_deref() {
         Some("disabled") => wgpu::CompareFunction::Always,
@@ -12689,6 +12700,30 @@ pub(crate) fn blend_state_from_we(blending: Option<&str>) -> wgpu::BlendState {
     }
 }
 
+/// `true` when a 3D model material pass is see-through. Wallpaper Engine treats an omitted or
+/// `"normal"` blending as opaque; every other mode alpha-blends (see the blend state in
+/// `compile_model3d_submesh_pass`).
+fn model3d_blending_is_see_through(blending: Option<&str>) -> bool {
+    !matches!(
+        blending
+            .unwrap_or("normal")
+            .to_ascii_lowercase()
+            .as_str(),
+        "normal" | "opaque" | "none"
+    )
+}
+
+/// Draw order for a 3D model's submeshes: the solid ones first, then the see-through ones.
+/// Both groups keep the model's load order. A model that lists a see-through face before its
+/// solid eyes and hair drew the eyes and hair first in load order, so the face could not sit
+/// over them; drawing solid parts first lets the see-through parts blend on top (#243).
+fn model3d_submesh_draw_order(see_through: &[bool]) -> Vec<usize> {
+    (0..see_through.len())
+        .filter(|&i| !see_through[i])
+        .chain((0..see_through.len()).filter(|&i| see_through[i]))
+        .collect()
+}
+
 fn is_ancestor_visible(
     mut parent_id: Option<u64>,
     obj_by_id: &HashMap<u64, &SceneObject>,
@@ -13955,6 +13990,31 @@ void main() {
             constants.get("tint2").and_then(Value::as_str),
             Some("0.1 0.05 0.0")
         );
+    }
+
+    #[test]
+    fn model3d_draw_order_puts_see_through_submeshes_after_solid_ones() {
+        // A see-through face loaded before the solid eyes and hair draws last.
+        assert_eq!(
+            model3d_submesh_draw_order(&[true, false, false]),
+            vec![1, 2, 0]
+        );
+        // Both groups keep the model's load order.
+        assert_eq!(
+            model3d_submesh_draw_order(&[false, true, false, true]),
+            vec![0, 2, 1, 3]
+        );
+        assert!(model3d_submesh_draw_order(&[]).is_empty());
+    }
+
+    #[test]
+    fn model3d_blending_treats_omitted_and_normal_as_solid() {
+        assert!(!model3d_blending_is_see_through(None));
+        assert!(!model3d_blending_is_see_through(Some("normal")));
+        assert!(!model3d_blending_is_see_through(Some("Opaque")));
+        assert!(model3d_blending_is_see_through(Some("translucent")));
+        assert!(model3d_blending_is_see_through(Some("additive")));
+        assert!(model3d_blending_is_see_through(Some("screen")));
     }
 
     #[test]
