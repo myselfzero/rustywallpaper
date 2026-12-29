@@ -22,6 +22,10 @@ except where this repo had its own edits:
   against it, with the few compatibility edits that took.
 - `render/src/scene_renderer.rs` draws a 3D model's solid submeshes before
   its see-through ones (each group keeps the model's load order).
+- `render/src/text.rs` centres text vertically the way Wallpaper Engine does
+  (first baseline half an ascender below the middle) and resolves
+  `systemfont_<family>` font references through the Windows font registry
+  (`Win32_System_Registry` feature on the existing `windows` 0.101 dep).
 - `render/src/particles.rs` carries the 2.5.0 behaviour (rope renderer,
   control-point emitters, vortex v2, turbulent spawn parameters, cursor-less
   hints) on top of our typed operator / spawn-initializer plan.
