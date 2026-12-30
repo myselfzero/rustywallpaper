@@ -218,11 +218,13 @@ pub(crate) fn inspector_cards(&self, p: &Palette, cx: &mut Context<Self>) -> Vec
         // this wallpaper: fit, speed, colour.
         // Web and scene wallpapers fill their surface; the engine ignores
         // fit for them, so the control would lie — hide it.
-        let sel_is_web = self
+        let sel_kind = self
             .selected
             .and_then(|i| self.videos.get(i))
-            .map(|v| matches!(crate::state::media_kind(v), "web" | "scene"))
-            .unwrap_or(false);
+            .map(|v| crate::state::media_kind(v))
+            .unwrap_or("");
+        let sel_is_web = matches!(sel_kind, "web" | "scene");
+        let sel_is_scene = sel_kind == "scene";
         if !sel_is_web {
             out.push(Self::settings_card(
                 p,
@@ -248,6 +250,44 @@ pub(crate) fn inspector_cards(&self, p: &Palette, cx: &mut Context<Self>) -> Vec
                         ),
                         Self::fit_segment(p, Fit::Center, self.fit == Fit::Center, "Center", cx),
                     ])
+                    .into_any_element(),
+            ));
+        }
+        if sel_is_scene {
+            let cur = self.settings.render_scale_pct;
+            out.push(Self::settings_card(
+                p,
+                "Render size",
+                "",
+                h_flex()
+                    .w_full()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(6.))
+                    .bg(p.content_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .children(
+                        [(50u32, "50%"), (75, "75%"), (85, "85%"), (100, "100%")]
+                            .into_iter()
+                            .map(|(pct, label)| {
+                                Self::segment(
+                                    p,
+                                    ElementId::Name(format!("insp-scale-{pct}").into()),
+                                    label,
+                                    cur == pct,
+                                    cx,
+                                    move |this, cx| {
+                                        if this.settings.render_scale_pct != pct {
+                                            this.settings.render_scale_pct = pct;
+                                            crate::state::save_settings(&this.settings);
+                                            this.send_engine_settings(cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                )
+                            }),
+                    )
                     .into_any_element(),
             ));
         }
