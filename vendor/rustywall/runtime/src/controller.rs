@@ -1024,6 +1024,11 @@ impl Controller {
                     _ => 30,
                 };
                 scene.set_fps_cap(fps);
+                let target_scale = self
+                    .adaptive_profile
+                    .render_scale_pct
+                    .min(self.config.settings.behavior.render_scale_pct.max(50));
+                scene.set_render_scale(target_scale);
             }
         }
     }
@@ -1990,8 +1995,45 @@ impl Controller {
         self.scene.as_ref().and_then(|scene| scene.next_frame_due())
     }
 
-    /// Renders one scene frame once the frame period has elapsed.
+    /// Renders one scene frame once the frame period has elapsed and drains completed
+    /// off-thread scene loads immediately when woken by the background loader.
     pub(crate) fn service_scene(&mut self) {
+        let poll = self
+            .scene
+            .as_mut()
+            .map(|scene| scene.poll_loaded())
+            .unwrap_or_default();
+        if !poll.ready_monitors.is_empty() {
+            for target in &mut self.targets {
+                if target.dynamic
+                    && target.kind == "scene"
+                    && poll.ready_monitors.iter().any(|m| m == &target.mapping.monitor)
+                {
+                    target.ready = true;
+                    unsafe {
+                        let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
+        if let Some(err) = poll.error {
+            let total_failure = self
+                .scene
+                .as_ref()
+                .is_some_and(|s| !s.has_any_renderer() && !s.is_loading());
+            if total_failure {
+                self.fallback_internal(&err);
+                return;
+            }
+            self.error = err;
+            self.persist_status();
+            self.notify_ui();
+        }
+        if poll.settled || !poll.ready_monitors.is_empty() {
+            self.publish_policy(false);
+            self.persist_status();
+            self.notify_ui();
+        }
         let now = Instant::now();
         let due = self
             .scene
@@ -2322,18 +2364,33 @@ impl Controller {
     }
 
     pub(crate) fn hibernation_condition(&self) -> Option<Duration> {
-        if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif") {
+        if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif" | "scene") {
+            return None;
+        }
+        if self.targets.iter().any(|t| t.dynamic && !t.released && t.kind == "web") {
+            return None;
+        }
+        let is_scene = self.config.kind == "scene"
+            || self
+                .targets
+                .iter()
+                .any(|t| t.dynamic && !t.released && t.kind == "scene");
+        // Never interrupt an active off-thread scene load to hibernate it.
+        if self.scene.as_ref().is_some_and(|s| s.is_loading()) {
             return None;
         }
         if self.policy.has(policy::DISPLAY_OFF | SAVER) {
-            return Some(Duration::from_secs(3));
+            return Some(Duration::from_secs(if is_scene { 15 } else { 3 }));
         }
         if self.policy.has(LOCKED) {
             return Some(Duration::from_secs(120));
         }
         if self.paused_by_app_rule {
-            return Some(Duration::from_secs(60));
+            return Some(Duration::from_secs(if is_scene { 120 } else { 60 }));
         }
+        // Longer grace for scenes so brief alt-tabs never reload a large .pkg, while
+        // sustained gaming or movies drop GPU textures and commit memory back to ~25 MB.
+        let cover_grace = Duration::from_secs(if is_scene { 180 } else { 60 });
         if (self.policy.has(FULLSCREEN) || self.last_fullscreen_active)
             && self.fullscreen_pauses_playback()
         {
@@ -2343,7 +2400,7 @@ impl Controller {
             let fg = unsafe { GetForegroundWindow() };
             let own_pid = unsafe { GetCurrentProcessId() };
             if self.foreground_covers_all_outputs(fg, own_pid) {
-                return Some(Duration::from_secs(60));
+                return Some(cover_grace);
             }
             if self.targets.is_empty() {
                 return None;
@@ -2353,7 +2410,7 @@ impl Controller {
             let dynamic: Vec<_> = self
                 .targets
                 .iter()
-                .filter(|t| t.dynamic && !t.released && !matches!(t.kind, "web" | "scene"))
+                .filter(|t| t.dynamic && !t.released && t.kind != "web")
                 .collect();
             if !dynamic.is_empty()
                 && dynamic.iter().all(|t| {
@@ -2364,7 +2421,7 @@ impl Controller {
                             || t.coalescer.state == CoverageState::Covered)
                 })
             {
-                return Some(Duration::from_secs(60));
+                return Some(cover_grace);
             }
             return None;
         }
@@ -2374,7 +2431,7 @@ impl Controller {
             let fg = unsafe { GetForegroundWindow() };
             let own_pid = unsafe { GetCurrentProcessId() };
             if self.foreground_covers_all_outputs(fg, own_pid) {
-                return Some(Duration::from_secs(60));
+                return Some(cover_grace);
             }
         }
         None
@@ -2424,7 +2481,7 @@ impl Controller {
         if self.hibernated
             && cond.is_none()
             && self.config.active
-            && matches!(self.config.kind.as_str(), "video" | "gif")
+            && matches!(self.config.kind.as_str(), "video" | "gif" | "scene")
             && !self.policy.has(PAUSED)
         {
             self.hibernated = false;
@@ -2612,6 +2669,107 @@ impl Controller {
             }
         }
         self.preloader.request(candidates);
+    }
+
+    /// Incrementally updates per-monitor scene assignments inside the live `SceneSession`
+    /// without destroying untouched monitors' renderers, hosts, or `GpuContext`.
+    pub(crate) fn try_hot_swap_scene(&mut self) -> bool {
+        if self.scene.is_none()
+            || self.media.is_some()
+            || self.web.is_some()
+            || self.targets.is_empty()
+            || !self.targets.iter().any(|t| t.dynamic)
+            || self.needs_rebuild
+            || self.hibernated
+            || self.policy.has(policy::RESOURCE_PRESSURE)
+            || !self.topology.qualified()
+            || self.topology.outputs.is_empty()
+        {
+            return false;
+        }
+        let outputs_snapshot = self.topology.outputs.clone();
+        if heal_config_assignments(&mut self.config, &outputs_snapshot) {
+            self.persist_config();
+        }
+        let resolved = resolve_outputs(&self.config, &self.topology.outputs);
+        let mut updated_assignments: Vec<(usize, OutputAssignment)> = Vec::new();
+        for (idx, target) in self.targets.iter().enumerate() {
+            let assignment = if self.config.monitor_mode == "per-monitor" {
+                resolved.concrete.assignment(&target.mapping.monitor)
+            } else {
+                OutputAssignment {
+                    monitor: target.mapping.monitor.clone(),
+                    path: self.config.path.clone(),
+                    poster: self.config.poster.clone(),
+                    fit: self.config.fit.clone(),
+                    playlist: String::new(),
+                    identity: target.mapping.stable_identity.clone(),
+                    settings: self.config.settings.clone(),
+                    playlist_index: 0,
+                }
+            };
+            let next_kind = media_kind_for_path(&assignment.path);
+            let exists = !assignment.path.is_empty()
+                && !assignment.path.starts_with(r"\\")
+                && std::path::Path::new(&assignment.path).exists();
+            let should_be_dynamic = target.mapping.supported && exists;
+            if target.kind != "scene" || next_kind != "scene" || target.dynamic != should_be_dynamic
+            {
+                return false;
+            }
+            updated_assignments.push((idx, assignment));
+        }
+
+        for (idx, assignment) in &updated_assignments {
+            let target = &mut self.targets[*idx];
+            let poster_changed = target.assignment.poster != assignment.poster
+                || target.assignment.fit != assignment.fit;
+            target.assignment = assignment.clone();
+            target.coalescer.discover(now_us());
+            if poster_changed {
+                target.poster_verified = false;
+                target.poster_error.clear();
+            }
+        }
+        let mut merged_props = saved_scene_props_map(&self.targets);
+        for (k, v) in &self.scene_props {
+            merged_props.insert(k.clone(), v.clone());
+        }
+        let mut merged_options = saved_scene_options_map(&self.targets);
+        for (k, v) in &self.scene_options {
+            merged_options.insert(k.clone(), v.clone());
+        }
+        let render_scale_pct = self
+            .adaptive_profile
+            .render_scale_pct
+            .min(self.config.settings.behavior.render_scale_pct.max(50));
+        let adaptive_fps_cap = self.adaptive_profile.adaptive_fps_cap;
+        let synced = self.scene.as_mut().is_some_and(|scene| {
+            scene.sync_assignments(
+                &self.config,
+                &self.targets,
+                &merged_props,
+                &merged_options,
+                render_scale_pct,
+                adaptive_fps_cap,
+            )
+        });
+        if !synced {
+            return false;
+        }
+        self.unresolved_outputs = resolved.unresolved;
+        self.scene_rest.reset();
+        self.state = "scene".into();
+        self.error.clear();
+        self.recovery_reason.clear();
+        self.publish_policy(false);
+        self.attach_tray();
+        self.sync_hotkeys();
+        if self.rotations.is_empty() {
+            self.load_rotations();
+        }
+        self.notify_ui();
+        true
     }
 
     pub(crate) fn try_hot_swap_media(&mut self) -> bool {
@@ -3676,18 +3834,14 @@ impl Controller {
                 &merged_options,
                 render_scale_pct,
                 self.adaptive_profile.adaptive_fps_cap,
+                self.window.0 as isize,
             ) {
                 Ok(scene) => {
                     self.scene = Some(scene);
                     self.scene_rest.reset();
-                    for target in &mut self.targets {
-                        if target.dynamic && target.kind == "scene" {
-                            target.ready = true;
-                            unsafe {
-                                let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
-                            }
-                        }
-                    }
+                    // Targets become ready and visible in `service_scene()` as each
+                    // background-loaded scene finishes and paints frame 1, keeping the
+                    // static desktop wallpaper visible with zero black flash while loading.
                 }
                 Err(error) => {
                     let reason = capability_message(&error);
@@ -4499,7 +4653,7 @@ impl Controller {
                 self.generations.media_changed();
                 self.session_snapshot(true);
                 self.publish_policy(true);
-                if !self.try_hot_swap_media() {
+                if !self.try_hot_swap_media() && !self.try_hot_swap_scene() {
                     self.start_domain()?;
                 }
                 self.record_recent();
@@ -5239,7 +5393,7 @@ impl Controller {
             candidate.poster = candidate.path.clone();
         }
         }
-        let can_hot_swap = self.media.is_some()
+        let can_hot_swap_media = self.media.is_some()
             && self.web.is_none()
             && self.scene.is_none()
             && candidate.kind != "web"
@@ -5254,10 +5408,21 @@ impl Controller {
             // stay (measured: cold only=primary still showed 3).
             && candidate.settings.behavior.only_output
                 == previous_config.settings.behavior.only_output;
+        let can_hot_swap_scene = self.scene.is_some()
+            && self.media.is_none()
+            && self.web.is_none()
+            && candidate.kind == "scene"
+            && previous_config.kind == "scene"
+            && candidate.monitor_mode == previous_config.monitor_mode
+            && candidate.output == previous_config.output
+            && candidate.settings.behavior.only_output
+                == previous_config.settings.behavior.only_output;
+        let can_hot_swap = can_hot_swap_media || can_hot_swap_scene;
         if std::env::var_os("RW_DEBUG").is_some() {
             eprintln!(
-                "selection: can_hot_swap={can_hot_swap} media={} mode_eq={} output_eq={} mode={} -> {}",
+                "selection: can_hot_swap={can_hot_swap} media={} scene={} mode_eq={} output_eq={} mode={} -> {}",
                 self.media.is_some(),
+                self.scene.is_some(),
                 candidate.monitor_mode == previous_config.monitor_mode,
                 candidate.output == previous_config.output,
                 previous_config.monitor_mode,
@@ -5267,7 +5432,12 @@ impl Controller {
         if can_hot_swap {
             candidate.active = true;
             self.config = candidate.clone();
-            if self.try_hot_swap_media() {
+            let swapped = if can_hot_swap_scene {
+                self.try_hot_swap_scene()
+            } else {
+                self.try_hot_swap_media()
+            };
+            if swapped {
                 // Answer the command now; the file writes (config.json, last-status.json,
                 // recent.json — ~22 ms together) happen from the idle loop.
                 self.sync_hotkeys();

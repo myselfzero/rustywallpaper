@@ -562,6 +562,10 @@ impl Controller {
         );
         value.set("hibernated", self.hibernated);
         value.set("hibernated_count", self.hibernated_count as f64);
+        value.set(
+            "scene_loading",
+            self.scene.as_ref().is_some_and(|s| s.is_loading()),
+        );
         value.set("notifications_sent", f64::from(self.notifications_sent));
         value.set("taskbar", self.taskbar.status_json());
         value.set("taskbar_hud", self.taskbar_hud.status_json());
@@ -993,7 +997,8 @@ impl Controller {
             } else {
                 false
             };
-            self.qos.set(if self.needs_rebuild || boot_boost_active {
+            let scene_loading = self.scene.as_ref().is_some_and(|s| s.is_loading());
+            self.qos.set(if self.needs_rebuild || boot_boost_active || scene_loading {
                 QosMode::Deadline
             } else {
                 QosMode::Eco

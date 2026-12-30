@@ -8,13 +8,14 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use frame_audio::{SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
 use frame_render::{
-    GpuContext, GpuContextConfig, RenderError, SceneAssetSource, SceneMonitorSurface, SceneQualityConfig,
-    SceneRenderer, ShaderWallpaper,
+    GpuContext, GpuContextConfig, PreparedScene, RenderError, SceneAssetSource,
+    SceneMonitorSurface, SceneQualityConfig, SceneRenderer, ShaderWallpaper,
 };
 use rustywall_core::config::{is_shader_path, Config};
 use rustywall_core::{Error, Result};
@@ -45,12 +46,54 @@ impl HasDisplayHandle for HostWindow {
 }
 
 struct SurfaceSlot {
+    monitor: String,
     surface: SceneMonitorSurface,
     renderer: usize,
     /// Monitor rectangle in virtual desktop pixels (left, top, right, bottom).
     bounds: (i32, i32, i32, i32),
     /// Hidden behind other windows: nothing is painted on it.
     covered: bool,
+}
+
+enum LoadedPayload {
+    Scene(PreparedScene),
+    Shader(ShaderWallpaper),
+}
+
+struct LoadCompletion {
+    generation: u64,
+    slot: usize,
+    result: Result<LoadedPayload>,
+}
+
+struct PendingLoad {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Outcome of draining completed background scene loads on the main thread.
+#[derive(Default)]
+pub(crate) struct SceneLoadPoll {
+    /// Monitor device names whose bound renderer just became ready and painted frame 1.
+    pub(crate) ready_monitors: Vec<String>,
+    /// First non-cancelled load error encountered, if any.
+    pub(crate) error: Option<String>,
+    /// True once at least one load finished and no further loads remain in flight.
+    pub(crate) settled: bool,
+}
+
+fn wake_runtime_loop(wake_hwnd: isize) {
+    if wake_hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(windows::Win32::Foundation::HWND(wake_hwnd as *mut _)),
+            crate::controller::INBOX_WAKE_MESSAGE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    }
 }
 
 /// True when the window under `(x, y)` is the desktop shell or one of our own
@@ -113,16 +156,6 @@ fn scenes(painters: &[Option<Painter>]) -> impl Iterator<Item = &SceneRenderer> 
         Some(Painter::Scene(scene)) => Some(&**scene),
         _ => None,
     })
-}
-
-fn sound_specs(painters: &mut [Option<Painter>]) -> Vec<frame_audio::SoundLayerSpec> {
-    let mut all = Vec::new();
-    for painter in painters.iter_mut() {
-        if let Some(Painter::Scene(scene)) = painter {
-            all.extend(scene.take_sound_specs());
-        }
-    }
-    all
 }
 
 pub(crate) fn canonical_scene_key(path: &Path) -> String {
@@ -197,14 +230,22 @@ fn shader_date() -> [f32; 4] {
 pub(crate) struct SceneSession {
     surfaces: Vec<SurfaceSlot>,
     renderers: Vec<Option<Painter>>,
+    pending_loads: Vec<Option<PendingLoad>>,
+    slot_sound_specs: Vec<Vec<frame_audio::SoundLayerSpec>>,
     sound: Option<SceneSoundPlayer>,
     audio: Option<WasapiLoopbackCapture>,
     media: Option<SmtcMediaMonitor>,
-    gpu: GpuContext,
+    gpu: Arc<GpuContext>,
+    load_serial: Arc<Mutex<()>>,
+    load_tx: mpsc::Sender<LoadCompletion>,
+    load_rx: mpsc::Receiver<LoadCompletion>,
+    load_gen: u64,
+    wake_hwnd: isize,
     format: wgpu::TextureFormat,
     paths: Vec<PathBuf>,
     path_keys: Vec<String>,
     viewports: Vec<(u32, u32)>,
+    shader_sizes: Vec<Vec<(u32, u32)>>,
     overrides_by_path: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     options_by_path: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     quality: SceneQualityConfig,
@@ -232,6 +273,14 @@ pub(crate) struct SceneSession {
     /// Frames `present()` has advanced. Counts a paint that settles straight
     /// back into the park so the runtime can refresh coverage once after it.
     paints: Cell<u64>,
+}
+
+impl Drop for SceneSession {
+    fn drop(&mut self) {
+        for pending in self.pending_loads.iter().flatten() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// How often a parked still scene wakes to look for a change (cursor, settings,
@@ -320,35 +369,97 @@ fn visible_outputs<'a>(
         .chain((0..count).filter(move |index| Some(*index) != lead && visible(*index)))
 }
 
-fn build_renderer(
+fn prepare_payload_bg(
     gpu: &GpuContext,
     path: &std::path::Path,
     format: wgpu::TextureFormat,
     viewport: (u32, u32),
+    shader_sizes: &[(u32, u32)],
     overrides: &BTreeMap<String, serde_json::Value>,
     scene_options: &BTreeMap<String, serde_json::Value>,
     quality: SceneQualityConfig,
-) -> Result<Painter> {
+    cancel: &AtomicBool,
+) -> Result<LoadedPayload> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::new("scene load cancelled"));
+    }
     if is_shader_path(&path.to_string_lossy()) {
-        // The file may have changed since it was chosen.
         check_shader(path)?;
-        return ShaderWallpaper::load(gpu, path, format)
-            .map(Painter::Shader)
-            .map_err(shader_error);
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::new("scene load cancelled"));
+        }
+        let shader = ShaderWallpaper::load(gpu, path, format).map_err(shader_error)?;
+        for &(w, h) in shader_sizes {
+            shader.prepare(gpu, w, h).map_err(shader_error)?;
+        }
+        return Ok(LoadedPayload::Shader(shader));
     }
     let assets = SceneAssetSource::open(path, None)
         .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?
         .with_user_property_overrides(overrides.clone())
         .with_scene_option_overrides(scene_options.clone());
-    SceneRenderer::load_for_viewport_with_quality(
-        gpu,
-        &assets,
-        format,
-        Some(viewport),
-        quality,
+    SceneRenderer::prepare_for_viewport_with_quality(gpu, assets, Some(viewport), quality, cancel)
+        .map(LoadedPayload::Scene)
+        .map_err(|e| Error::new(format!("scene wallpaper: {e}")))
+}
+
+fn target_size(target: &Target) -> (u32, u32) {
+    let bounds = target.mapping.bounds;
+    (
+        (bounds.right - bounds.left).max(1) as u32,
+        (bounds.bottom - bounds.top).max(1) as u32,
     )
-    .map(|scene| Painter::Scene(Box::new(scene)))
-    .map_err(|e| Error::new(format!("scene wallpaper: {e}")))
+}
+
+fn target_bounds(target: &Target) -> (i32, i32, i32, i32) {
+    let bounds = target.mapping.bounds;
+    (bounds.left, bounds.top, bounds.right, bounds.bottom)
+}
+
+fn effective_scene_fps(config: &Config, scene_targets: &[&Target], adaptive_cap: u32) -> u32 {
+    let target_fps = scene_targets
+        .iter()
+        .map(|t| t.assignment.settings.fps_cap)
+        .filter(|&cap| cap > 0)
+        .max()
+        .unwrap_or(config.settings.fps_cap);
+    match (target_fps, adaptive_cap) {
+        (a, b) if a > 0 && b > 0 => a.min(b),
+        (a, _) if a > 0 => a,
+        (_, b) if b > 0 => b,
+        _ => 30,
+    }
+}
+
+fn build_slot_layout(
+    scene_targets: &[&Target],
+) -> (Vec<PathBuf>, Vec<String>, Vec<(u32, u32)>, Vec<Vec<(u32, u32)>>, Vec<usize>) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut path_keys: Vec<String> = Vec::new();
+    let mut viewports: Vec<(u32, u32)> = Vec::new();
+    let mut shader_sizes: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut surface_renderer_idx: Vec<usize> = Vec::with_capacity(scene_targets.len());
+    for target in scene_targets {
+        let path = PathBuf::from(&target.assignment.path);
+        let key = canonical_scene_key(&path);
+        let (tw, th) = target_size(target);
+        if let Some(pos) = path_keys.iter().position(|k| k == &key) {
+            viewports[pos].0 = viewports[pos].0.max(tw);
+            viewports[pos].1 = viewports[pos].1.max(th);
+            if !shader_sizes[pos].contains(&(tw, th)) {
+                shader_sizes[pos].push((tw, th));
+            }
+            surface_renderer_idx.push(pos);
+        } else {
+            let pos = paths.len();
+            path_keys.push(key);
+            paths.push(path);
+            viewports.push((tw, th));
+            shader_sizes.push(vec![(tw, th)]);
+            surface_renderer_idx.push(pos);
+        }
+    }
+    (paths, path_keys, viewports, shader_sizes, surface_renderer_idx)
 }
 
 impl SceneSession {
@@ -359,6 +470,7 @@ impl SceneSession {
         options_by_path: &BTreeMap<String, BTreeMap<String, serde_json::Value>>,
         render_scale_pct: u32,
         effective_fps_cap: u32,
+        wake_hwnd: isize,
     ) -> Result<Self> {
         let scene_targets: Vec<&Target> = targets
             .iter()
@@ -367,33 +479,11 @@ impl SceneSession {
         let Some(first) = scene_targets.first().copied() else {
             return Err(Error::new("scene wallpaper: no output host"));
         };
-        let target_fps = scene_targets
-            .iter()
-            .map(|t| t.assignment.settings.fps_cap)
-            .filter(|&cap| cap > 0)
-            .max()
-            .unwrap_or(config.settings.fps_cap);
-        let fps = match (target_fps, effective_fps_cap) {
-            (a, b) if a > 0 && b > 0 => a.min(b),
-            (a, _) if a > 0 => a,
-            (_, b) if b > 0 => b,
-            _ => 30,
-        };
+        let fps = effective_scene_fps(config, &scene_targets, effective_fps_cap);
         let window_of = |target: &Target| -> Result<HostWindow> {
             NonZeroIsize::new(target.host.window().0 as isize)
                 .map(HostWindow)
                 .ok_or_else(|| Error::new("scene wallpaper: output host window is missing"))
-        };
-        let size_of = |target: &Target| -> (u32, u32) {
-            let bounds = target.mapping.bounds;
-            (
-                (bounds.right - bounds.left).max(1) as u32,
-                (bounds.bottom - bounds.top).max(1) as u32,
-            )
-        };
-        let bounds_of = |target: &Target| -> (i32, i32, i32, i32) {
-            let bounds = target.mapping.bounds;
-            (bounds.left, bounds.top, bounds.right, bounds.bottom)
         };
         let gpu_config = GpuContextConfig::default();
         let instance = GpuContext::create_instance(gpu_config);
@@ -406,13 +496,15 @@ impl SceneSession {
             let window = window_of(target)?;
             let surface = unsafe { GpuContext::create_surface_for_window(&instance, &window) }
                 .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?;
-            surface_handles.push((surface, size_of(target)));
+            surface_handles.push((surface, target_size(target)));
         }
         // All surfaces are created from the same instance before the GPU
         // context takes ownership of it.
-        let gpu = GpuContext::new(instance, Some(&first_surface), gpu_config)
-            .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?;
-        let (first_w, first_h) = size_of(first);
+        let gpu = Arc::new(
+            GpuContext::new(instance, Some(&first_surface), gpu_config)
+                .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?,
+        );
+        let (first_w, first_h) = target_size(first);
         let first_monitor = SceneMonitorSurface::new(&gpu, first_surface, first_w, first_h)
             .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?;
         let format = first_monitor.format();
@@ -420,91 +512,54 @@ impl SceneSession {
         for (surface, (w, h)) in surface_handles {
             pending.push((surface, w, h));
         }
-        let mut paths: Vec<PathBuf> = Vec::new();
-        let mut path_keys: Vec<String> = Vec::new();
-        let mut viewports: Vec<(u32, u32)> = Vec::new();
-        for target in &scene_targets {
-            let path = PathBuf::from(&target.assignment.path);
-            let (tw, th) = size_of(target);
-            if let Some(pos) = paths.iter().position(|q| q == &path) {
-                viewports[pos].0 = viewports[pos].0.max(tw);
-                viewports[pos].1 = viewports[pos].1.max(th);
-            } else {
-                path_keys.push(canonical_scene_key(&path));
-                paths.push(path);
-                viewports.push((tw, th));
-            }
-        }
-        let index_of = |path: &str| -> usize {
-            let path = PathBuf::from(path);
-            paths.iter().position(|q| q == &path).unwrap_or(0)
-        };
+        let (paths, path_keys, viewports, shader_sizes, surface_renderer_idx) =
+            build_slot_layout(&scene_targets);
         let mut quality = SceneQualityConfig::default();
         if render_scale_pct > 0 && render_scale_pct <= 100 {
             quality.render_scale_percent = render_scale_pct.clamp(50, 100) as u8;
         }
-        let empty = BTreeMap::new();
-        let mut renderers = Vec::with_capacity(paths.len());
-        for (idx, path) in paths.iter().enumerate() {
-            let key = &path_keys[idx];
-            let overrides = overrides_by_path.get(key).unwrap_or(&empty);
-            let scene_opts = options_by_path.get(key).unwrap_or(&empty);
-            let renderer = build_renderer(
-                &gpu,
-                path,
-                format,
-                viewports[idx],
-                overrides,
-                scene_opts,
-                quality,
-            )?;
-            if let Painter::Shader(shader) = &renderer {
-                for target in scene_targets.iter().filter(|t| path == Path::new(&t.assignment.path)) {
-                    let (width, height) = size_of(target);
-                    shader.prepare(&gpu, width, height).map_err(shader_error)?;
-                }
-            }
-            renderers.push(Some(renderer));
-        }
         let mut surfaces = vec![SurfaceSlot {
+            monitor: first.mapping.monitor.clone(),
             surface: first_monitor,
-            renderer: index_of(&first.assignment.path),
-            bounds: bounds_of(first),
+            renderer: surface_renderer_idx[0],
+            bounds: target_bounds(first),
             covered: false,
         }];
         for (index, (surface, w, h)) in pending.into_iter().enumerate() {
             let monitor = SceneMonitorSurface::new(&gpu, surface, w, h)
                 .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?;
+            let target = scene_targets[index + 1];
             surfaces.push(SurfaceSlot {
+                monitor: target.mapping.monitor.clone(),
                 surface: monitor,
-                renderer: index_of(&scene_targets[index + 1].assignment.path),
-                bounds: bounds_of(scene_targets[index + 1]),
+                renderer: surface_renderer_idx[index + 1],
+                bounds: target_bounds(target),
                 covered: false,
             });
         }
         let volume = (config.settings.audio.volume as f32 / 100.0).clamp(0.0, 1.0);
         let muted = config.settings.audio.muted;
-        let uses_audio = renderers
-            .iter()
-            .flatten()
-            .any(Painter::uses_audio);
-        let uses_media = scenes(&renderers).any(SceneRenderer::uses_media);
-        let all_specs = sound_specs(&mut renderers);
-        let sound = (!all_specs.is_empty())
-            .then(|| SceneSoundPlayer::start(all_specs, volume, muted));
-        let audio = uses_audio.then(WasapiLoopbackCapture::start);
-        let media = uses_media.then(SmtcMediaMonitor::start);
+        let slot_count = paths.len();
+        let (load_tx, load_rx) = mpsc::channel();
         let mut session = Self {
             surfaces,
-            renderers,
-            sound,
-            audio,
-            media,
+            renderers: (0..slot_count).map(|_| None).collect(),
+            pending_loads: (0..slot_count).map(|_| None).collect(),
+            slot_sound_specs: vec![Vec::new(); slot_count],
+            sound: None,
+            audio: None,
+            media: None,
             gpu,
+            load_serial: Arc::new(Mutex::new(())),
+            load_tx,
+            load_rx,
+            load_gen: 0,
+            wake_hwnd,
             format,
             paths,
             path_keys,
             viewports,
+            shader_sizes,
             overrides_by_path: overrides_by_path.clone(),
             options_by_path: options_by_path.clone(),
             quality,
@@ -523,17 +578,348 @@ impl SceneSession {
             still_painted: false,
             paints: Cell::new(0),
         };
-        // Paint the first frame now so the scene is on screen before the next tick.
-        session.present();
-        session.settle_if_still();
-        // Loading leaves QuickJS garbage and the pages it touched behind; drop the garbage
-        // and hand the pages back now, as frame-tools does after its load, instead of
-        // carrying them until the engine's next idle trim.
-        for renderer in scenes(&session.renderers) {
-            renderer.run_script_gc();
+        // Launch off-thread scene preparation for each unique scene path so the IPC/message
+        // loop stays responsive while .pkg decompression, texture resizing, and GPU uploads run.
+        for idx in 0..slot_count {
+            session.spawn_load(idx);
         }
-        rustywall_win::process::trim_working_set();
         Ok(session)
+    }
+
+    /// True while any scene slot is being prepared on a background loader thread.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.pending_loads.iter().any(Option::is_some)
+    }
+
+    /// True once at least one scene renderer is loaded and ready to paint.
+    pub(crate) fn has_any_renderer(&self) -> bool {
+        self.renderers.iter().any(Option::is_some)
+    }
+
+    /// Spawns a background preparation job for `slot`, cancelling any older in-flight load
+    /// for that slot and releasing the previous renderer first to avoid 2x peak VRAM/commit.
+    fn spawn_load(&mut self, slot: usize) {
+        if slot >= self.paths.len() {
+            return;
+        }
+        if let Some(old) = self.pending_loads[slot].take() {
+            old.cancel.store(true, Ordering::Release);
+        }
+        if self.renderers[slot].take().is_some() {
+            self.gpu.wait_idle();
+        }
+        let had_sound = !self.slot_sound_specs[slot].is_empty();
+        self.slot_sound_specs[slot].clear();
+        if had_sound {
+            self.refresh_auxiliary_monitors(true);
+        }
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let generation = self.load_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pending_loads[slot] = Some(PendingLoad {
+            generation,
+            cancel: Arc::clone(&cancel),
+        });
+        let gpu = Arc::clone(&self.gpu);
+        let serial = Arc::clone(&self.load_serial);
+        let tx = self.load_tx.clone();
+        let wake_hwnd = self.wake_hwnd;
+        let path = self.paths[slot].clone();
+        let key = self.path_keys[slot].clone();
+        let viewport = self.viewports[slot];
+        let shader_sizes = self.shader_sizes[slot].clone();
+        let overrides = self
+            .overrides_by_path
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let scene_options = self.options_by_path.get(&key).cloned().unwrap_or_default();
+        let quality = self.quality;
+        let format = self.format;
+
+        let spawned = std::thread::Builder::new()
+            .name("rw-scene-load".into())
+            .spawn(move || {
+                // Serialize multi-monitor scene preparations so peak CPU RAM stays bounded
+                // to one scene's texture decode at a time while delivering each monitor as
+                // soon as its own scene finishes.
+                let _guard = serial.lock().unwrap_or_else(|e| e.into_inner());
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = prepare_payload_bg(
+                    &gpu,
+                    &path,
+                    format,
+                    viewport,
+                    &shader_sizes,
+                    &overrides,
+                    &scene_options,
+                    quality,
+                    &cancel,
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = tx.send(LoadCompletion {
+                    generation,
+                    slot,
+                    result,
+                });
+                wake_runtime_loop(wake_hwnd);
+            });
+        if let Err(err) = spawned {
+            self.pending_loads[slot] = None;
+            let _ = self.load_tx.send(LoadCompletion {
+                generation,
+                slot,
+                result: Err(Error::new(format!("scene loader thread: {err}"))),
+            });
+            wake_runtime_loop(wake_hwnd);
+        }
+    }
+
+    /// Drains completed off-thread scene loads, performs fast main-thread pipeline/script
+    /// finalization, paints frame 1, and reports newly ready monitors.
+    pub(crate) fn poll_loaded(&mut self) -> SceneLoadPoll {
+        let mut out = SceneLoadPoll::default();
+        let mut installed_any = false;
+        let mut finished_any = false;
+        let mut sound_changed = false;
+        while let Ok(msg) = self.load_rx.try_recv() {
+            let expected_gen = self
+                .pending_loads
+                .get(msg.slot)
+                .and_then(|p| p.as_ref())
+                .map(|p| p.generation);
+            if expected_gen != Some(msg.generation) {
+                continue;
+            }
+            self.pending_loads[msg.slot] = None;
+            finished_any = true;
+            match msg.result {
+                Ok(LoadedPayload::Scene(prepared)) => {
+                    match SceneRenderer::finish_prepared(&self.gpu, prepared, self.format) {
+                        Ok(mut scene) => {
+                            scene.run_script_gc();
+                            let specs = scene.take_sound_specs();
+                            if !specs.is_empty() || !self.slot_sound_specs[msg.slot].is_empty() {
+                                sound_changed = true;
+                            }
+                            self.slot_sound_specs[msg.slot] = specs;
+                            self.renderers[msg.slot] = Some(Painter::Scene(Box::new(scene)));
+                            installed_any = true;
+                            for s in &self.surfaces {
+                                if s.renderer == msg.slot {
+                                    out.ready_monitors.push(s.monitor.clone());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if out.error.is_none() {
+                                out.error = Some(format!("scene wallpaper: {err}"));
+                            }
+                        }
+                    }
+                }
+                Ok(LoadedPayload::Shader(shader)) => {
+                    if !self.slot_sound_specs[msg.slot].is_empty() {
+                        self.slot_sound_specs[msg.slot].clear();
+                        sound_changed = true;
+                    }
+                    self.renderers[msg.slot] = Some(Painter::Shader(shader));
+                    installed_any = true;
+                    for s in &self.surfaces {
+                        if s.renderer == msg.slot {
+                            out.ready_monitors.push(s.monitor.clone());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if out.error.is_none() {
+                        out.error = Some(err.message().to_string());
+                    }
+                }
+            }
+        }
+        if installed_any {
+            self.refresh_auxiliary_monitors(sound_changed);
+            self.last_frame = Instant::now();
+            self.next_due = Instant::now();
+            self.still_painted = false;
+            self.present();
+            self.settle_if_still();
+        }
+        if finished_any && !self.is_loading() {
+            out.settled = true;
+            // Hand back temporary load pages once all active scenes have finished loading.
+            rustywall_win::process::trim_working_set();
+        }
+        out
+    }
+
+    fn refresh_auxiliary_monitors(&mut self, sound_changed: bool) {
+        if sound_changed {
+            let all_specs: Vec<frame_audio::SoundLayerSpec> = self
+                .slot_sound_specs
+                .iter()
+                .flatten()
+                .cloned()
+                .collect();
+            self.sound = (!all_specs.is_empty()).then(|| {
+                SceneSoundPlayer::start(all_specs, self.volume, self.muted || self.paused)
+            });
+        }
+        if self.renderers.iter().flatten().any(Painter::uses_audio) {
+            if self.audio.is_none() {
+                self.audio = Some(WasapiLoopbackCapture::start());
+            }
+        } else if !self.is_loading() {
+            self.audio = None;
+        }
+        if scenes(&self.renderers).any(SceneRenderer::uses_media) {
+            if self.media.is_none() {
+                self.media = Some(SmtcMediaMonitor::start());
+                self.media_rev = 0;
+            }
+        } else if !self.is_loading() {
+            self.media = None;
+        }
+    }
+
+    /// Incrementally reconciles per-monitor scene assignments against the live session.
+    /// Monitors whose scene path, viewport, overrides, options, and render scale are unchanged
+    /// keep their live renderer with zero reload or visual interruption; only changed scenes
+    /// are loaded asynchronously in the background. Returns `false` if the surface set itself
+    /// changed and a full session start is required.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_assignments(
+        &mut self,
+        config: &Config,
+        targets: &[Target],
+        overrides_by_path: &BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        options_by_path: &BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        render_scale_pct: u32,
+        effective_fps_cap: u32,
+    ) -> bool {
+        let scene_targets: Vec<&Target> = targets
+            .iter()
+            .filter(|t| t.dynamic && t.kind == "scene")
+            .collect();
+        if scene_targets.len() != self.surfaces.len() {
+            return false;
+        }
+        for (slot, target) in self.surfaces.iter().zip(scene_targets.iter()) {
+            if slot.monitor != target.mapping.monitor || slot.bounds != target_bounds(target) {
+                return false;
+            }
+        }
+        let fps = effective_scene_fps(config, &scene_targets, effective_fps_cap);
+        self.set_fps_cap(fps);
+        let volume = (config.settings.audio.volume as f32 / 100.0).clamp(0.0, 1.0);
+        let muted = config.settings.audio.muted;
+        self.set_muted(muted, config.settings.audio.volume);
+        let _ = volume;
+
+        let mut new_quality = self.quality;
+        if render_scale_pct > 0 && render_scale_pct <= 100 {
+            new_quality.render_scale_percent = render_scale_pct.clamp(50, 100) as u8;
+        }
+        let quality_same = new_quality.render_scale_percent == self.quality.render_scale_percent;
+        let (new_paths, new_keys, new_viewports, new_shader_sizes, surface_renderer_idx) =
+            build_slot_layout(&scene_targets);
+
+        let empty = BTreeMap::new();
+        let old_count = self.paths.len();
+        let mut old_renderers = std::mem::take(&mut self.renderers);
+        let mut old_pending = std::mem::take(&mut self.pending_loads);
+        let mut old_sound_specs = std::mem::take(&mut self.slot_sound_specs);
+        let old_keys = std::mem::take(&mut self.path_keys);
+        let old_viewports = std::mem::take(&mut self.viewports);
+        let old_shader_sizes = std::mem::take(&mut self.shader_sizes);
+        let old_overrides = std::mem::take(&mut self.overrides_by_path);
+        let old_options = std::mem::take(&mut self.options_by_path);
+
+        let new_count = new_paths.len();
+        let mut new_renderers: Vec<Option<Painter>> = (0..new_count).map(|_| None).collect();
+        let mut new_sound_specs: Vec<Vec<frame_audio::SoundLayerSpec>> =
+            vec![Vec::new(); new_count];
+        let mut needs_load: Vec<usize> = Vec::new();
+
+        for new_i in 0..new_count {
+            let key = &new_keys[new_i];
+            let want_ov = overrides_by_path.get(key).unwrap_or(&empty);
+            let want_opt = options_by_path.get(key).unwrap_or(&empty);
+            let reused = if quality_same {
+                (0..old_count).find(|&old_i| {
+                    old_renderers[old_i].is_some()
+                        && old_keys[old_i] == *key
+                        && old_viewports[old_i] == new_viewports[new_i]
+                        && old_shader_sizes[old_i] == new_shader_sizes[new_i]
+                        && old_overrides.get(&old_keys[old_i]).unwrap_or(&empty) == want_ov
+                        && old_options.get(&old_keys[old_i]).unwrap_or(&empty) == want_opt
+                })
+            } else {
+                None
+            };
+            if let Some(old_i) = reused {
+                new_renderers[new_i] = old_renderers[old_i].take();
+                new_sound_specs[new_i] = std::mem::take(&mut old_sound_specs[old_i]);
+            } else {
+                needs_load.push(new_i);
+            }
+        }
+
+        // Cancel any superseded background loads and release replaced renderers before
+        // queueing new loads so GPU textures are freed before replacement allocations land.
+        for pending in old_pending.drain(..).flatten() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        let dropped_any = old_renderers.iter().any(Option::is_some);
+        let dropped_sound = old_sound_specs.iter().any(|v| !v.is_empty());
+        drop(old_renderers);
+        if dropped_any {
+            self.gpu.wait_idle();
+        }
+
+        for (slot, &r_idx) in self.surfaces.iter_mut().zip(surface_renderer_idx.iter()) {
+            slot.renderer = r_idx;
+        }
+        self.paths = new_paths;
+        self.path_keys = new_keys;
+        self.viewports = new_viewports;
+        self.shader_sizes = new_shader_sizes;
+        self.overrides_by_path = overrides_by_path.clone();
+        self.options_by_path = options_by_path.clone();
+        self.quality = new_quality;
+        self.renderers = new_renderers;
+        self.pending_loads = (0..new_count).map(|_| None).collect();
+        self.slot_sound_specs = new_sound_specs;
+
+        for idx in needs_load {
+            self.spawn_load(idx);
+        }
+        self.refresh_auxiliary_monitors(dropped_sound);
+        self.still_painted = false;
+        if self.has_any_renderer() {
+            self.present();
+            self.settle_if_still();
+        }
+        true
+    }
+
+    /// Updates the scene render resolution scale live (50-100%) by asynchronously reloading
+    /// non-shader scene renderers when the clamped percentage changes.
+    pub(crate) fn set_render_scale(&mut self, render_scale_pct: u32) {
+        if render_scale_pct == 0 {
+            return;
+        }
+        let clamped = render_scale_pct.clamp(50, 100) as u8;
+        if self.quality.render_scale_percent == clamped {
+            return;
+        }
+        self.quality.render_scale_percent = clamped;
+        self.rebuild_renderers(None);
     }
 
     /// Updates the target frame rate cap live without rebuilding renderers.
@@ -545,7 +931,9 @@ impl SceneSession {
     /// All renderers of this session show the same frame forever unless their
     /// window or settings change (`SceneRenderer::is_strictly_static`).
     fn strictly_static(&self) -> bool {
-        self.renderers.iter().flatten().all(Painter::is_static)
+        !self.is_loading()
+            && self.renderers.iter().any(Option::is_some)
+            && self.renderers.iter().flatten().all(Painter::is_static)
     }
 
     /// After a paint of a strictly static scene: let the GPU finish, hand the
@@ -644,50 +1032,16 @@ impl SceneSession {
     }
 
     fn rebuild_renderers(&mut self, only_index: Option<usize>) {
-        let empty = BTreeMap::new();
         for index in 0..self.paths.len() {
             if only_index.is_some_and(|want| want != index) {
                 continue;
             }
-            if matches!(self.renderers[index], Some(Painter::Shader(_))) {
+            if is_shader_path(&self.paths[index].to_string_lossy()) {
                 continue;
             }
-            // Drop the old renderer before constructing the replacement so the old
-            // scene's GPU textures and script heap are freed before new allocations land.
-            self.renderers[index] = None;
-            self.gpu.wait_idle();
-            let path = self.paths[index].clone();
-            let key = &self.path_keys[index];
-            let overrides = self.overrides_by_path.get(key).unwrap_or(&empty);
-            let scene_options = self.options_by_path.get(key).unwrap_or(&empty);
-            if let Ok(renderer) = build_renderer(
-                &self.gpu,
-                &path,
-                self.format,
-                self.viewports[index],
-                overrides,
-                scene_options,
-                self.quality,
-            ) {
-                self.renderers[index] = Some(renderer);
-            }
+            self.spawn_load(index);
         }
-        // A rebuilt renderer may carry new sound layers; combine specs across all active
-        // renderers so multi-monitor scenes do not overwrite one another's audio.
-        let all_specs = sound_specs(&mut self.renderers);
-        self.sound = (!all_specs.is_empty()).then(|| {
-            SceneSoundPlayer::start(all_specs, self.volume, self.muted || self.paused)
-        });
-        if self.audio.is_none() && self.renderers.iter().flatten().any(Painter::uses_audio) {
-            self.audio = Some(WasapiLoopbackCapture::start());
-        }
-        if self.media.is_none() && scenes(&self.renderers).any(SceneRenderer::uses_media) {
-            self.media = Some(SmtcMediaMonitor::start());
-            self.media_rev = 0;
-        }
-        self.present();
         self.still_painted = false;
-        self.settle_if_still();
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool) {
@@ -716,7 +1070,7 @@ impl SceneSession {
             self.last_frame = Instant::now();
             // a resume paints again, also for a still scene that was parked
             self.still_painted = false;
-            if paused {
+            if paused && !self.is_loading() {
                 // A paused scene should cost only the frame it leaves on screen: hand back
                 // the script heap and the pages the load touched, as frame-tools does on pause.
                 for renderer in scenes(&self.renderers) {
@@ -755,7 +1109,7 @@ impl SceneSession {
     }
 
     pub(crate) fn next_frame_due(&self) -> Option<Instant> {
-        if self.paused {
+        if self.paused || !self.has_any_renderer() {
             return None;
         }
         // A parked still scene has no frame to paint: it only wakes now and then to look for a
