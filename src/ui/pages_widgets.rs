@@ -192,41 +192,35 @@ impl Studio {
                     .spawn(async move {
                         let path = widget_preview_png_hires(&key, entry, Some(&w2));
                         rustywall_win::widgets::release_widget_preview_canvas();
+                        // Drop any older look's renders of this instance off the UI thread.
+                        if let Some(ref pp) = path {
+                            let dir = state::dir().join("widget-previews");
+                            if let Ok(rd) = std::fs::read_dir(&dir) {
+                                let prefix = format!("sel-{}-", uid2);
+                                for e in rd.flatten() {
+                                    let n = e.file_name().to_string_lossy().into_owned();
+                                    if n.starts_with(&prefix) && n.ends_with("-hires.png") {
+                                        let p = e.path();
+                                        if p != *pp {
+                                            let _ = std::fs::remove_file(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         path
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if let Some(pp) = rendered {
-                        let old = this.widget_previews.insert(map_key2, pp.clone());
-                        if let Some(old) = old {
-                            if old != pp {
-                                let _ = std::fs::remove_file(old);
-                            }
-                        }
-                        // drop any older look's renders of this instance
-                        let dir = state::dir().join("widget-previews");
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
-                            let prefix = format!("sel-{}-", uid2);
-                            for e in rd.flatten() {
-                                let n = e.file_name().to_string_lossy().into_owned();
-                                if n.starts_with(&prefix) && n.ends_with("-hires.png") {
-                                    let p = e.path();
-                                    if p != pp {
-                                        let _ = std::fs::remove_file(p);
-                                    }
-                                }
-                            }
-                        }
+                        this.widget_previews.insert(map_key2, pp);
                     }
                     cx.notify();
                 });
             })
             .detach();
         }
-        self.widget_previews
-            .get(&map_key)
-            .filter(|p| p.is_file())
-            .cloned()
+        self.widget_previews.get(&map_key).cloned()
     }
 
     /// Unbiased (Mica) delegate; see the doc on the `wgt_` helper.
@@ -752,14 +746,22 @@ impl Studio {
         );
 
         let mut cat_rows: Vec<AnyElement> = Vec::new();
-        // The paths go in at once and the pictures are drawn off the UI thread (tens of ms each
-        // x 31 = a visible tab-switch stall); their sizes follow when they are all on disk.
-        if self.catalog_previews.is_empty() {
-            self.catalog_previews = catalog_preview_files();
+        // Load existing catalogue preview metadata and draw missing PNGs off the UI thread.
+        // Only insert paths that exist on disk so GPUI never spawns 31 failing asset loads
+        // before `widget-previews/` is created.
+        if self.catalog_previews.is_empty() && !self.catalog_previews_loading {
+            self.catalog_previews_loading = true;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().spawn(async { draw_catalog_previews() }).await;
+                let files = cx
+                    .background_executor()
+                    .spawn(async {
+                        draw_catalog_previews();
+                        catalog_preview_files()
+                    })
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.catalog_previews = catalog_preview_files();
+                    this.catalog_previews_loading = false;
+                    this.catalog_previews = files;
                     cx.notify();
                 });
             })
@@ -793,8 +795,7 @@ impl Studio {
                         // the still's own aspect (max 44px); the stage
                         // fill is fixed dark so Clear/transparent widgets
                         // read, in both themes.
-                        Some((path, dims)) => {
-                            let (iw, ih) = dims.unwrap_or((3, 2));
+                        Some((path, Some((iw, ih)))) => {
                             let aspect = (iw.max(1) as f32) / (ih.max(1) as f32);
                             let bw = 88.0f32;
                             let bh = (bw / aspect).clamp(28.0, 48.0);
@@ -811,7 +812,7 @@ impl Studio {
                                 .child(img(path).w_full())
                                 .into_any_element()
                         }
-                        None => div()
+                        _ => div()
                             .w(px(88.))
                             .h(px(36.))
                             .flex_none()
@@ -892,6 +893,7 @@ impl Studio {
                     for w in &cfg.widgets {
                         match self.widget_instance_preview(w, cx) {
                             Some(path) => board.push({
+                                let uid_pick = w.uid.clone();
                                 let card_el: AnyElement = div()
                                     .id(format!("wgt-board-{}", w.uid))
                                     .w_full()
@@ -900,7 +902,13 @@ impl Studio {
                                     .border_1()
                                     .border_color(border)
                                     .cursor_pointer()
+                                    .hover(|s| s.border_color(p.accent))
                                     .child(img(path).w_full())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.widget_sel = Some(uid_pick.clone());
+                                        this.widget_delete_armed = None;
+                                        cx.notify();
+                                    }))
                                     .into_any_element();
                                 if self.animations() {
                                     if let Some((_, exit_gen, _)) = self.widget_dying.get(&w.uid) {
@@ -1098,6 +1106,7 @@ impl Studio {
                                     if let Some(c) = this.widgets_cfg.as_mut() {
                                         c.widgets.retain(|x| x.uid != uid_del);
                                     }
+                                    this.widget_profiles.labels.remove(&uid_del);
                                     if this.widget_delete_armed.as_deref() == Some(uid_del.as_str()) {
                                         this.widget_delete_armed = None;
                                     }
@@ -1123,15 +1132,12 @@ impl Studio {
                 .border_color(border)
                 .bg(p.content_bg)
                 .child(
-                    v_flex()
+                    div()
                         .id("widget-preview-body")
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.widget_preview_scroll)
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .children(pk),
+                        .child(v_flex().w_full().px_4().py_3().gap_2().children(pk)),
                 )
                 .child(
                     Scrollbar::vertical(&self.widget_preview_scroll)
@@ -1153,15 +1159,12 @@ impl Studio {
             .border_color(border)
             .bg(p.content_bg)
             .child(
-                v_flex()
+                div()
                     .id("widgets-body")
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.widgets_scroll)
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .children(left_kids),
+                    .child(v_flex().w_full().px_4().py_3().gap_2().children(left_kids)),
             )
             .child(
                 Scrollbar::vertical(&self.widgets_scroll)
@@ -2155,15 +2158,12 @@ impl Studio {
             .border_color(border)
             .bg(p.content_bg)
             .child(
-                v_flex()
+                div()
                     .id("widget-editor-body")
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.widget_editor_scroll)
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .children(rk),
+                    .child(v_flex().w_full().px_4().py_3().gap_2().children(rk)),
             )
             .child(
                 Scrollbar::vertical(&self.widget_editor_scroll)
@@ -2178,6 +2178,7 @@ impl Studio {
         h_flex()
             .w_full()
             .h_full()
+            .min_h_0()
             .gap(px(12.))
             .child(left_pane)
             .child(preview_pane)

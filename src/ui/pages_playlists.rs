@@ -321,33 +321,37 @@ impl Studio {
             );
         }
 
-        let left_body = v_flex()
+        let left_body = div()
             .id("playlists-body")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.playlists_scroll)
-            .px_4()
-            .py_3()
-            .gap_2()
-            .child(Self::pl_heading(&p, crate::i18n::t("Playlists")))
-            .child(Self::pl_caption(&p, crate::i18n::t("PLAYLIST SELECTION")))
-            .child(picker)
-            .child(interval)
-            .child(v_flex().w_full().gap_1().children(toggles))
-            .child(add_btn)
-            .child(Self::pl_caption(&p, "ITEMS"))
             .child(
                 v_flex()
                     .w_full()
-                    .p_2()
-                    .gap_1()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(hover)
-                    .children(item_rows),
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .child(Self::pl_heading(&p, crate::i18n::t("Playlists")))
+                    .child(Self::pl_caption(&p, crate::i18n::t("PLAYLIST SELECTION")))
+                    .child(picker)
+                    .child(interval)
+                    .child(v_flex().w_full().gap_1().children(toggles))
+                    .child(add_btn)
+                    .child(Self::pl_caption(&p, "ITEMS"))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_2()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(hover)
+                            .children(item_rows),
+                    )
+                    .child(h_flex().w_full().gap_1().children(bottom_btns)),
             )
-            .child(h_flex().w_full().gap_1().children(bottom_btns))
             .into_any_element();
 
         let left_pane = div()
@@ -381,98 +385,107 @@ impl Studio {
             .border_color(border)
             .bg(p.content_bg)
             .child(
-                v_flex()
+                div()
                     .id("rotation-body")
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.rotation_scroll)
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .child(Self::pl_heading(&p, "Rotation"))
-                    .child(Self::pl_caption(&p, crate::i18n::t("ENGINE CONTROL")))
                     .child(
-                        Button::new("pl-play")
-                            .label(crate::i18n::t("Play playlist"))
-                            .when(can_play, |b| b.primary())
+                        v_flex()
                             .w_full()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                playlist_save_form(this);
-                                let Some(pl) =
-                                    this.playlist_sel.and_then(|i| this.playlists.get(i).cloned())
-                                else {
-                                    this.note = Some(crate::i18n::t("Pick a playlist first").into());
-                                    cx.notify();
-                                    return;
-                                };
-                                if pl.items.is_empty() {
-                                    this.note = Some(crate::i18n::t("Playlist is empty").into());
-                                    cx.notify();
-                                    return;
-                                }
-                                let id = pl.id.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let (result, now) = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let r = engine::call(&["--playlist", &id]);
-                                            (r.map(|_| ()), engine::status())
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .child(Self::pl_heading(&p, "Rotation"))
+                            .child(Self::pl_caption(&p, crate::i18n::t("ENGINE CONTROL")))
+                            .child(
+                                Button::new("pl-play")
+                                    .label(crate::i18n::t("Play playlist"))
+                                    .when(can_play, |b| b.primary())
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        playlist_save_form(this);
+                                        let Some(pl) =
+                                            this.playlist_sel.and_then(|i| this.playlists.get(i).cloned())
+                                        else {
+                                            this.note = Some(crate::i18n::t("Pick a playlist first").into());
+                                            cx.notify();
+                                            return;
+                                        };
+                                        if pl.items.is_empty() {
+                                            this.note = Some(crate::i18n::t("Playlist is empty").into());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let id = pl.id.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let (result, now) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    match engine::call(&["--playlist", &id]) {
+                                                        Ok(v) => (Ok(()), Some(engine::now_from_value(v))),
+                                                        Err(e) => (Err(e), engine::status_live()),
+                                                    }
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.note = result.err();
+                                                this.playing = now;
+                                                cx.notify();
+                                            });
                                         })
-                                        .await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.note = result.err();
-                                        this.playing = now;
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            })),
-                    )
-                    .children([
-                        Button::new("pl-nav-prev")
-                            .label(crate::i18n::t("Previous"))
-                            .w_full()
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.spawn(async move |this, cx| {
-                                    let (result, now) = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let r = engine::call(&["--previous"]);
-                                            (r.map(|_| ()), engine::status())
+                                        .detach();
+                                    })),
+                            )
+                            .children([
+                                Button::new("pl-nav-prev")
+                                    .label(crate::i18n::t("Previous"))
+                                    .w_full()
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.spawn(async move |this, cx| {
+                                            let (result, now) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    match engine::call(&["--previous"]) {
+                                                        Ok(v) => (Ok(()), Some(engine::now_from_value(v))),
+                                                        Err(e) => (Err(e), engine::status_live()),
+                                                    }
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.note = result.err();
+                                                this.playing = now;
+                                                cx.notify();
+                                            });
                                         })
-                                        .await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.note = result.err();
-                                        this.playing = now;
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            }))
-                            .into_any_element(),
-                        Button::new("pl-nav-next")
-                            .label(crate::i18n::t("Next"))
-                            .w_full()
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.spawn(async move |this, cx| {
-                                    let (result, now) = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let r = engine::call(&["--next"]);
-                                            (r.map(|_| ()), engine::status())
+                                        .detach();
+                                    }))
+                                    .into_any_element(),
+                                Button::new("pl-nav-next")
+                                    .label(crate::i18n::t("Next"))
+                                    .w_full()
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.spawn(async move |this, cx| {
+                                            let (result, now) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    match engine::call(&["--next"]) {
+                                                        Ok(v) => (Ok(()), Some(engine::now_from_value(v))),
+                                                        Err(e) => (Err(e), engine::status_live()),
+                                                    }
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.note = result.err();
+                                                this.playing = now;
+                                                cx.notify();
+                                            });
                                         })
-                                        .await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.note = result.err();
-                                        this.playing = now;
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            }))
-                            .into_any_element(),
-                    ])
-
+                                        .detach();
+                                    }))
+                                    .into_any_element(),
+                            ]),
+                    ),
             )
             .child(
                 Scrollbar::vertical(&self.rotation_scroll)
@@ -484,6 +497,7 @@ impl Studio {
         h_flex()
             .w_full()
             .h_full()
+            .min_h_0()
             .gap(px(12.))
             .child(left_pane)
             .child(right_pane)

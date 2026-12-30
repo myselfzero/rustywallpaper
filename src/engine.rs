@@ -86,6 +86,9 @@ fn command_for(args: &[&str]) -> Option<rustywall_core::config::Command> {
                 let text = std::fs::read_to_string(args.get(pos + 1)?).ok()?;
                 cmd.payload = rustywall_core::Json::parse(&text).ok()?;
             }
+            if let Some(pos) = args.iter().position(|a| *a == "--path") {
+                cmd.path = args.get(pos + 1)?.to_string();
+            }
         }
         "--assign-file" => {
             cmd.verb = "assign".into();
@@ -357,13 +360,12 @@ impl Now {
     }
 }
 
-pub fn status() -> Option<Now> {
-    let v = call(&["--status"]).ok()?;
+pub fn now_from_value(v: Value) -> Now {
     let s = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let cfg = v.get("configuration").cloned().unwrap_or(Value::Null);
     let cfg_str = |key: &str| cfg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let counters = v.get("lifetime_counters").cloned().unwrap_or(Value::Null);
-    Some(Now {
+    Now {
         state: s("state"),
         path: cfg_str("path"),
         fit: cfg_str("fit"),
@@ -439,17 +441,23 @@ pub fn status() -> Option<Now> {
                     .collect()
             })
             .unwrap_or_default(),
-    })
+    }
+}
+
+pub fn status() -> Option<Now> {
+    call(&["--status"]).ok().map(now_from_value)
 }
 
 /// The engine's live status only when a runtime is up: no process is started for a
-/// caller (the tray menu) that just wants to know whether something plays right now.
+/// caller (the poll loop or tray menu) that just wants to know whether something plays right now.
 pub fn status_live() -> Option<Now> {
     let id = identity()?;
     if !rustywall_win::ipc::pipe_present(id) {
         return None;
     }
-    status()
+    let mut cmd = rustywall_core::config::Command::default();
+    cmd.verb = "status".into();
+    send_direct(id, &cmd).ok().map(now_from_value)
 }
 
 /// Writes the settings document the runtime reads (`--settings-file`) into the state dir and
@@ -509,6 +517,21 @@ pub fn send_config(verb: &str, payload: Option<&Value>) -> Result<Value, String>
         }
         None => call(&[&flag]),
     }
+}
+
+/// Sends a scene-targeted config verb (`scene-properties` / `scene-options`) along with
+/// the target scene folder so the engine only rebuilds that specific scene.
+pub fn send_config_for_path(verb: &str, path: &Path, payload: &Value) -> Result<Value, String> {
+    let flag = format!("--{verb}");
+    let file = write_payload(verb, payload)?;
+    let file = file.to_string_lossy().into_owned();
+    let path_str = path.to_string_lossy().into_owned();
+    call(&[&flag, "--payload-file", &file, "--path", &path_str])
+}
+
+/// True when the resident engine runtime pipe is currently listening.
+pub fn is_running() -> bool {
+    identity().is_some_and(rustywall_win::ipc::pipe_present)
 }
 
 /// Applies a video: the runtime starts on the first call, crossfades on later ones.
@@ -594,6 +617,9 @@ pub fn next() -> Result<Value, String> {
 }
 
 pub fn stop() -> Result<Value, String> {
+    if !is_running() {
+        return Ok(serde_json::json!({ "state": "not-running" }));
+    }
     call(&["--stop"])
 }
 
@@ -674,5 +700,32 @@ mod tests {
         assert_eq!(cmd.verb, "set-image");
         assert_eq!(cmd.monitor_mode, "span");
         assert_eq!(cmd.fit, "fill");
+    }
+
+    #[test]
+    fn scene_config_verbs_preserve_target_path_and_now_parses_value() {
+        let tmp = std::env::temp_dir().join("rw_scene_prop_test.json");
+        std::fs::write(&tmp, r#"{"wind": 5}"#).expect("write temp payload");
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let cmd = command_for(&[
+            "--scene-properties",
+            "--payload-file",
+            &tmp_str,
+            "--path",
+            r"F:\SteamLibrary\workshop\3365960230",
+        ])
+        .expect("scene-properties with path is a known command");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(cmd.verb, "scene-properties");
+        assert_eq!(cmd.path, r"F:\SteamLibrary\workshop\3365960230");
+
+        let parsed = now_from_value(serde_json::json!({
+            "state": "scene",
+            "configuration": { "path": "C:\\scene", "fit": "fill" },
+            "lifetime_counters": { "presents": 42 }
+        }));
+        assert_eq!(parsed.state, "scene");
+        assert_eq!(parsed.path, "C:\\scene");
+        assert_eq!(parsed.presents, 42);
     }
 }

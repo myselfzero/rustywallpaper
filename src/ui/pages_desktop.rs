@@ -587,25 +587,29 @@ impl Studio {
             .border_color(border)
             .bg(p.content_bg)
             .child(
-                v_flex()
+                div()
                     .id("desktop-body")
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.desktop_scroll)
-                    .px_4()
-                    .py_3()
-                    .gap_1()
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
+                            .px_4()
+                            .py_3()
                             .gap_1()
-                            .children([
-                                tab_btn(layout::DESKTOP_TAB_TASKBAR, "Taskbar", cx),
-                                tab_btn(layout::DESKTOP_TAB_STATS, crate::i18n::t("Live Stats"), cx),
-                                tab_btn(layout::DESKTOP_TAB_START_MENU, crate::i18n::t("Start Menu"), cx),
-                            ]),
-                    )
-                    .child(left_body),
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .children([
+                                        tab_btn(layout::DESKTOP_TAB_TASKBAR, "Taskbar", cx),
+                                        tab_btn(layout::DESKTOP_TAB_STATS, crate::i18n::t("Live Stats"), cx),
+                                        tab_btn(layout::DESKTOP_TAB_START_MENU, crate::i18n::t("Start Menu"), cx),
+                                    ]),
+                            )
+                            .child(left_body),
+                    ),
             )
             .child(
                 Scrollbar::vertical(&self.desktop_scroll)
@@ -617,6 +621,7 @@ impl Studio {
         h_flex()
             .w_full()
             .h_full()
+            .min_h_0()
             .child(left_pane)
             .into_any_element()
     }

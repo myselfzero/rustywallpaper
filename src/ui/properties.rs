@@ -224,7 +224,6 @@ impl Studio {
                     .insert(name_c.clone(), serde_json::json!(value));
                 match ev {
                     SliderEvent::Change(SliderValue::Single(_)) => {
-                        crate::state::save_web_props(&this.web_props);
                         this.queue_web_prop_send(dir_c.clone(), cx);
                     }
                     SliderEvent::Release(SliderValue::Single(_)) => {

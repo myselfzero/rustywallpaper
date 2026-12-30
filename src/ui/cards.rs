@@ -92,22 +92,17 @@ impl Studio {
                     }
                 }),
             );
-        if !self.animations() {
-            // Animations off: the press still has to show, so it dims while held.
-            return el.active(|s| s.opacity(0.8)).into_any_element();
+        if !self.animations() || !down {
+            // Avoid running a 130ms mount animation on every unpressed button whenever
+            // a page opens; only animate while actively held down.
+            return el.active(|s| s.opacity(0.84)).into_any_element();
         }
-        let anim_id: ElementId = (key, usize::from(down)).into();
+        let anim_id: ElementId = (key, 1usize).into();
         el.with_animation(
             anim_id,
             Animation::new(std::time::Duration::from_millis(PRESS_MS))
                 .with_easing(crate::motion::ease_out_quint()),
-            move |el, t| {
-                if down {
-                    el.opacity(1.0 - 0.16 * t).mt(px(1.0 * t))
-                } else {
-                    el.opacity(0.84 + 0.16 * t).mt(px(1.0 * (1.0 - t)))
-                }
-            },
+            move |el, t| el.opacity(1.0 - 0.16 * t).mt(px(1.0 * t)),
         )
         .into_any_element()
     }

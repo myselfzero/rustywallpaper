@@ -105,31 +105,36 @@ pub fn font(cx: &App, setting: &str) -> SharedString {
 /// sorted, internal `.`/`@` faces and cousin/mono/symbol families
 /// filtered out. The picker prepends its own "Default" row.
 pub fn system_families(cx: &App) -> Vec<String> {
-    register(cx);
-    let mut names: Vec<String> = cx
-        .text_system()
-        .all_font_names()
-        .into_iter()
-        .filter(|n| {
-            let t = n.trim();
-            !t.is_empty()
-                && !t.starts_with('.')
-                && !t.starts_with('@')
-                && !n.contains("Cascadia")
-                && !n.contains("Emoji")
-                && !n.contains("Symbols")
-                && !n.contains("Wingdings")
+    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FAMILIES
+        .get_or_init(|| {
+            register(cx);
+            let mut names: Vec<String> = cx
+                .text_system()
+                .all_font_names()
+                .into_iter()
+                .filter(|n| {
+                    let t = n.trim();
+                    !t.is_empty()
+                        && !t.starts_with('.')
+                        && !t.starts_with('@')
+                        && !n.contains("Cascadia")
+                        && !n.contains("Emoji")
+                        && !n.contains("Symbols")
+                        && !n.contains("Wingdings")
+                })
+                .collect();
+            names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+            names.dedup();
+            if let Some(i) = names.iter().position(|n| n == BUNDLED_NAME) {
+                let own = names.remove(i);
+                names.insert(0, own);
+            } else {
+                names.insert(0, BUNDLED_NAME.to_string());
+            }
+            names
         })
-        .collect();
-    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
-    names.dedup();
-    if let Some(i) = names.iter().position(|n| n == BUNDLED_NAME) {
-        let own = names.remove(i);
-        names.insert(0, own);
-    } else {
-        names.insert(0, BUNDLED_NAME.to_string());
-    }
-    names
+        .clone()
 }
 
 /// Applies `family` + base `size` (px) to the kit theme so kit controls

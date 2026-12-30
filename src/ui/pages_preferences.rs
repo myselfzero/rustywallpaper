@@ -1264,7 +1264,8 @@ impl Studio {
             ));
         }
 
-        if self.startup_known.is_none() {
+        if self.startup_known.is_none() && !self.startup_asked {
+            self.startup_asked = true;
             cx.spawn(async move |this, cx| {
                 let got = cx
                     .background_executor()
@@ -1274,8 +1275,7 @@ impl Studio {
                     if let Some(v) = got {
                         this.startup_known =
                             Some(v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false));
-                        // Only an answer repaints. The paint asks while the state is
-                        // unknown, so repainting for a refusal would never end.
+                        // Only an answer repaints.
                         cx.notify();
                     }
                 });
@@ -1304,12 +1304,15 @@ impl Studio {
                 this.startup_known = Some(next);
                 save_settings(&this.settings);
                 cx.spawn(async move |this, cx| {
-                    let _ = cx
+                    let now = cx
                         .background_executor()
-                        .spawn(async move { engine::set_startup(next) })
+                        .spawn(async move {
+                            let _ = engine::set_startup(next);
+                            engine::status_live()
+                        })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        this.playing = engine::status();
+                        this.playing = now;
                         cx.notify();
                     });
                 })
@@ -1592,6 +1595,7 @@ impl Studio {
                     div()
                         .id(format!("pref-font-{}", if value.is_empty() { "default".to_string() } else { value.clone() }))
                         .h(px(26.))
+                        .flex_none()
                         .px_2()
                         .rounded(px(6.))
                         .flex()
@@ -1625,13 +1629,12 @@ impl Studio {
                         .child(Input::new(&self.font_query_state).appearance(false).px_0()),
                 )
                 .child(
-                    v_flex()
+                    div()
                         .id("pref-font-list")
                         .w_full()
                         .h(px(168.))
                         .overflow_y_scroll()
-                        .gap_1()
-                        .children(rows),
+                        .child(v_flex().w_full().gap_1().children(rows)),
                 )
                 .into_any_element()
         };
@@ -2517,10 +2520,11 @@ impl Studio {
                     .iter()
                     .any(|id| id == page.id);
                 let page_id = page.id;
+                let fold_group = gpui::SharedString::from(format!("pref-fold-{pi}"));
                 body.push(
                     h_flex()
                         .id(("pref-page-head", pi))
-                        .group("pref-fold")
+                        .group(fold_group.clone())
                         .w_full()
                         .gap_3()
                         .items_center()
@@ -2578,7 +2582,7 @@ impl Studio {
                                 .font_family(crate::ui_font::icon_family())
                                 .text_size(px(12.))
                                 .text_color(p.text_secondary)
-                                .group_hover("pref-fold", |s| s.text_color(p.accent))
+                                .group_hover(fold_group, |s| s.text_color(p.accent))
                                 .child((if open { '\u{E70D}' } else { '\u{E76C}' }).to_string()),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
@@ -2612,65 +2616,71 @@ impl Studio {
                 }
             }
         }
-        let rail = v_flex()
+        let rail = div()
             .id("pref-rail")
             .w(px(186.))
             .flex_none()
             .h_full()
+            .min_h_0()
             .overflow_y_scroll()
-            .px_2()
-            .py_3()
-            .gap_1()
             .child(
-                div()
-                    .px_1()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(crate::i18n::t("Preferences")),
-            )
-            .child(
-                h_flex()
-                    .h(px(32.))
-                    .px_2()
-                    .mb_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(p.divider)
-                    .bg(p.tile_bg)
-                    .child(glyph('\u{E721}', 12., p.text_secondary))
-                    .child(Input::new(&self.pref_query).appearance(false).px_0()),
-            )
-            .children((0..nav::CATS.len()).map(|ci| {
-                let cat = &nav::CATS[ci];
-                let on = !searching && rail_cat == ci;
-                h_flex()
-                    .id(("pref-cat", ci))
-                    .h(px(32.))
+                v_flex()
                     .w_full()
                     .px_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(p.selection))
-                    .hover(|s| s.bg(p.hover))
-                    .child(glyph(cat.icon, 15., if on { p.accent } else { p.text_secondary }))
+                    .py_3()
+                    .gap_1()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(if on { p.text } else { p.text_secondary })
-                            .child(crate::i18n::t(cat.name).to_string()),
+                            .px_1()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(crate::i18n::t("Preferences")),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        this.pref_cat = ci;
-                        this.pref_flash = None;
-                        this.preferences_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }));
+                    .child(
+                        h_flex()
+                            .h(px(32.))
+                            .px_2()
+                            .mb_1()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(p.divider)
+                            .bg(p.tile_bg)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(glyph('\u{E721}', 12., p.text_secondary))
+                            .child(Input::new(&self.pref_query).appearance(false).px_0()),
+                    )
+                    .children((0..nav::CATS.len()).map(|ci| {
+                        let cat = &nav::CATS[ci];
+                        let on = !searching && rail_cat == ci;
+                        h_flex()
+                            .id(("pref-cat", ci))
+                            .h(px(32.))
+                            .w_full()
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(p.selection))
+                            .hover(|s| s.bg(p.hover))
+                            .child(glyph(cat.icon, 15., if on { p.accent } else { p.text_secondary }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if on { p.text } else { p.text_secondary })
+                                    .child(crate::i18n::t(cat.name).to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.pref_cat = ci;
+                                this.pref_flash = None;
+                                this.preferences_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })),
+            );
 
         let pane = div()
             .relative()
@@ -2679,17 +2689,12 @@ impl Studio {
             .min_w_0()
             .min_h_0()
             .child(
-                v_flex()
+                div()
                     .id("preferences-body")
                     .size_full()
-                    .flex_1()
-                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.preferences_scroll)
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .children(body),
+                    .child(v_flex().w_full().px_4().py_3().gap_2().children(body)),
             )
             .child(
                 Scrollbar::vertical(&self.preferences_scroll)
@@ -2702,6 +2707,7 @@ impl Studio {
         // the pane's height.
         h_flex()
             .size_full()
+            .min_h_0()
             .items_start()
             .child(rail)
             .child(pane)

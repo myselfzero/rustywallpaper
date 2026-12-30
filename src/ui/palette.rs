@@ -309,9 +309,17 @@ pub fn render_palette(studio: &Studio, cx: &mut Context<Studio>) -> AnyElement {
         .justify_center()
         .child(
             div()
+                .id("palette-scrim")
                 .absolute()
                 .inset_0()
-                .bg(gpui_kit::hsla(0., 0., 0., 0.45)),
+                .bg(gpui_kit::hsla(0., 0., 0., 0.45))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.palette_open = false;
+                        cx.notify();
+                    }),
+                ),
         )
         .child(
             v_flex()

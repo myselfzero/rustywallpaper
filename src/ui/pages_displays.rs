@@ -124,7 +124,7 @@ impl Studio {
         };
         let display_name = |raw: &str| -> String {
             if let Some(pid) = raw.strip_prefix("playlist:") {
-                load_playlists()
+                self.playlists
                     .iter()
                     .find(|l| l.id == pid)
                     .map(|l| format!("⧉ {}", l.name))
@@ -169,8 +169,16 @@ impl Studio {
             for (idx, (name, w, h, primary, x, y)) in monitors.iter().enumerate() {
                 let name = name.clone();
                 let shown = shown_for(&name);
-                let poster = poster_path(std::path::Path::new(&shown));
-                let has_poster = poster.exists();
+                let (poster, has_poster) = self
+                    .entry_for_path(std::path::Path::new(&shown))
+                    .map(|e| {
+                        if e.has_thumb {
+                            (e.thumb.clone(), true)
+                        } else {
+                            (e.poster.clone(), e.has_poster)
+                        }
+                    })
+                    .unwrap_or_else(|| (std::path::PathBuf::new(), false));
                 let left = base_w * ((x - min_x) as f32 / span_w);
                 let top = base_h * ((y - min_y) as f32 / span_h);
                 let rw = base_w * (*w as f32 / span_w);
@@ -388,8 +396,7 @@ impl Studio {
                 _ => "Fill",
             });
             let step = |this: &mut Self, name: &str, dir: i32, cx: &mut Context<Self>| {
-                let lists = load_playlists();
-                let total = this.videos.len() + lists.len();
+                let total = this.videos.len() + this.playlists.len();
                 if total == 0 {
                     return;
                 }
@@ -398,7 +405,7 @@ impl Studio {
                     Some(raw) if raw.starts_with("playlist:") => {
                         let pid = raw.strip_prefix("playlist:").unwrap_or("");
                         this.videos.len()
-                            + lists.iter().position(|l| l.id == pid).unwrap_or(0)
+                            + this.playlists.iter().position(|l| l.id == pid).unwrap_or(0)
                     }
                     Some(raw) => this
                         .videos
@@ -416,17 +423,13 @@ impl Studio {
                 let next = ((cur as i32 + dir).rem_euclid(total as i32).max(0) as usize) % total;
                 let value = if next < this.videos.len() {
                     let video = this.videos[next].clone();
-                    if crate::state::is_shader(&video) {
-                        // The engine draws a shader's picture: too slow for this thread.
-                        cx.background_executor()
-                            .spawn(async move { poster_for(&video) })
-                            .detach();
-                    } else {
-                        let _ = poster_for(&video);
-                    }
+                    // Poster generation runs off the UI thread for every media kind.
+                    cx.background_executor()
+                        .spawn(async move { poster_for(&video) })
+                        .detach();
                     this.videos[next].to_string_lossy().into_owned()
                 } else {
-                    format!("playlist:{}", lists[next - this.videos.len()].id)
+                    format!("playlist:{}", this.playlists[next - this.videos.len()].id)
                 };
                 this.settings.monitor_assignments.insert(name.to_string(), value);
                 save_settings(&this.settings);
@@ -554,19 +557,21 @@ impl Studio {
                 .into_any_element()
         } else {
             let tiles: Vec<AnyElement> = self
-                .videos
+                .library_entries
                 .iter()
                 .enumerate()
-                .map(|(i, v)| {
-                    let name = v
-                        .file_name()
-                        .map(|x| x.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let poster = poster_path(v);
-                    let has_poster = poster.exists();
+                .map(|(i, entry)| {
+                    let name = entry.name.clone();
+                    let (poster, has_poster) = if entry.has_thumb {
+                        (entry.thumb.clone(), true)
+                    } else if entry.has_poster && !entry.poster_is_gif {
+                        (entry.poster.clone(), true)
+                    } else {
+                        (entry.poster.clone(), entry.has_poster)
+                    };
                     let chosen = self.selected == Some(i);
-                    let kind = library_kind(v);
-                    let drag_path = v.clone();
+                    let kind = entry.library_kind;
+                    let drag_path = entry.path.clone();
                     let drag_label = name.clone();
                     div()
                         .id(("disp-pick", i))
@@ -650,7 +655,15 @@ impl Studio {
                         .into_any_element()
                 })
                 .collect();
-            h_flex().w_full().flex_wrap().gap_1().children(tiles).into_any_element()
+            // Horizontal single-row scroll strip so a 100+ wallpaper library never pushes
+            // the monitor canvas below the fold.
+            div()
+                .id("disp-pick-strip")
+                .w_full()
+                .h(px(72.))
+                .overflow_x_scroll()
+                .child(h_flex().h_full().items_center().gap_1().children(tiles))
+                .into_any_element()
         };
 
         // Scroll contract, as on Preferences and Performance: outer v_flex

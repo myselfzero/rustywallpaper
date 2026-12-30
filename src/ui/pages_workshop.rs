@@ -25,6 +25,7 @@ impl Studio {
         self.workshop_loaded = true;
         self.workshop_error = None;
         self.workshop_sel = None;
+        self.workshop_scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx

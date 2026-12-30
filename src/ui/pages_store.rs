@@ -44,6 +44,7 @@ impl Studio {
         self.store_loaded = true;
         self.store_error = None;
         self.store_sel = None;
+        self.store_scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx

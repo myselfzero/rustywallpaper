@@ -295,9 +295,31 @@ fn number_text(value: f64, decimals: u8) -> String {
     format!("{:.*}", decimals as usize, value)
 }
 
-/// Reads the project's own `scene.json` `general` block as JS-free values.
-/// Bound objects use their base `value`, which is what an unbound scene shows.
+/// Reads the project's own `scene.json` `general` block as JS-free values,
+/// cached by `(dir, project.json mtime, scene.json mtime)` so inspector
+/// repaints never re-read multi-MB `scene.json` files on the UI thread.
 fn scene_general_from_file(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
+    use std::sync::{Mutex, OnceLock};
+    let mtime_of = |p: PathBuf| -> u64 {
+        p.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    };
+    let proj_stamp = mtime_of(dir.join("project.json"));
+    let scene_stamp = mtime_of(dir.join("scene.json"));
+    let cache_key = (dir.to_path_buf(), proj_stamp, scene_stamp);
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<(PathBuf, u64, u64), serde_json::Map<String, serde_json::Value>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&cache_key)
+    {
+        return hit.clone();
+    }
     let mut general = serde_json::Map::new();
     let project_file = std::fs::read_to_string(dir.join("project.json"))
         .ok()
@@ -317,12 +339,21 @@ fn scene_general_from_file(dir: &Path) -> serde_json::Map<String, serde_json::Va
         })
         .unwrap_or_else(|| "scene.json".to_string());
     let Ok(text) = std::fs::read_to_string(dir.join(project_file)) else {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(cache_key, general.clone());
+        }
         return general;
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(cache_key, general.clone());
+        }
         return general;
     };
     let Some(block) = doc.get("general").and_then(|v| v.as_object()) else {
+        if let Ok(mut map) = cache.lock() {
+            map.insert(cache_key, general.clone());
+        }
         return general;
     };
     for (key, value) in block {
@@ -334,6 +365,12 @@ fn scene_general_from_file(dir: &Path) -> serde_json::Map<String, serde_json::Va
         if !base.is_null() {
             general.insert(key.clone(), base.clone());
         }
+    }
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 32 {
+            map.clear();
+        }
+        map.insert(cache_key, general.clone());
     }
     general
 }
@@ -430,7 +467,6 @@ impl Studio {
                     .insert(key_c.clone(), serde_json::json!(value));
                 match ev {
                     SliderEvent::Change(SliderValue::Single(_)) => {
-                        crate::state::save_scene_options(&this.scene_options);
                         this.queue_scene_option_send(dir_c.clone(), cx);
                     }
                     SliderEvent::Release(SliderValue::Single(_)) => {

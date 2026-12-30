@@ -640,11 +640,14 @@ pub(crate) fn liquid_slider(
         .track_focus(&focus)
         .child(track)
         .child(lane)
-        .child(canvas(move |b, _, _| {
+        .child(canvas(move |b, window, _| {
             b_probe.set(b);
             let w = f32::from(b.size.width);
             if w > 0.0 {
-                slider_widths().insert(id, w);
+                let prev = slider_widths().insert(id, w);
+                if prev.map_or(true, |old| (old - w).abs() > 0.5) {
+                    window.refresh();
+                }
             }
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .on_mouse_down(
@@ -694,8 +697,9 @@ pub(crate) fn liquid_slider(
     let state_out = state.clone();
     root
         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            LIQUID_DRAG.store(usize::MAX, Ordering::Relaxed);
-            if LIQUID_HELD.swap(usize::MAX, Ordering::Relaxed) == id {
+            let was_drag = LIQUID_DRAG.compare_exchange(id, usize::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            let was_held = LIQUID_HELD.compare_exchange(id, usize::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            if was_held {
                 let f = {
                     let st = state_up.read(cx);
                     let v = match st.value() {
@@ -707,11 +711,14 @@ pub(crate) fn liquid_slider(
                 };
                 drive(&state_up, window, cx, f, true);
             }
-            window.refresh();
+            if was_drag || was_held {
+                window.refresh();
+            }
         })
         .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            LIQUID_DRAG.store(usize::MAX, Ordering::Relaxed);
-            if LIQUID_HELD.swap(usize::MAX, Ordering::Relaxed) == id {
+            let was_drag = LIQUID_DRAG.compare_exchange(id, usize::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            let was_held = LIQUID_HELD.compare_exchange(id, usize::MAX, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+            if was_held {
                 let f = {
                     let st = state_out.read(cx);
                     let v = match st.value() {
@@ -723,7 +730,9 @@ pub(crate) fn liquid_slider(
                 };
                 drive(&state_out, window, cx, f, true);
             }
-            window.refresh();
+            if was_drag || was_held {
+                window.refresh();
+            }
         })
         .into_any_element()
 }

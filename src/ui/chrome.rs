@@ -83,8 +83,8 @@ impl Studio {
                 .overflow_y_scroll()
                 .track_scroll(&self.inspector_scroll)
                 .child(
-                    // Right inset clears the overlay scrollbar.
-                    v_flex().w_full().pl_2().pr_4().pt_1().pb_2().gap_1().children(
+                    // Right inset clears the overlay scrollbar; pb_8 clears the 28px bottom fade.
+                    v_flex().w_full().pl_2().pr_4().pt_1().pb_8().gap_1().children(
                         self.inspector_cards(&p, cx),
                     ),
                 ),
@@ -165,7 +165,7 @@ impl Studio {
                     if is_fav {
                         Hsla { h: 0.13, s: 0.90, l: 0.65, a: 1.0 }
                     } else {
-                        muted
+                        Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.82 }
                     },
                 ))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -234,7 +234,16 @@ impl Studio {
                             .unwrap_or_default(),
                         0,
                     ))
-                    .child(chip(format!("{sel_ext} · {sel_size:.1} MB"), 0))
+                    .when(!sel_ext.is_empty() || sel_size > 0.0, |row| {
+                        let meta_label = if sel_ext.is_empty() {
+                            format!("{sel_size:.1} MB")
+                        } else if sel_size > 0.0 {
+                            format!("{sel_ext} · {sel_size:.1} MB")
+                        } else {
+                            sel_ext.clone()
+                        };
+                        row.child(chip(meta_label, 0))
+                    })
                     .when(is_playing_sel, |row| {
                         row.child(chip(
                             if is_paused_sel {

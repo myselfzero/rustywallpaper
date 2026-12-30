@@ -323,20 +323,209 @@ pub fn entry_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Precomputed metadata for one library wallpaper, built off the UI thread so
+/// `Studio::render()` never touches the filesystem (`is_dir`, `exists`, `metadata`,
+/// `project.json`, or `read_dir`) during paint.
+#[derive(Clone, Debug)]
+pub struct LibraryEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub name_lower: String,
+    pub kind: &'static str,
+    pub library_kind: &'static str,
+    pub kind_badge: &'static str,
+    pub ext: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub poster: PathBuf,
+    pub has_poster: bool,
+    pub thumb: PathBuf,
+    pub has_thumb: bool,
+    pub poster_is_gif: bool,
+    pub anim_thumb: PathBuf,
+    pub has_anim_thumb: bool,
+    pub workshop_id: Option<String>,
+}
+
+fn dir_shallow_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            sum = sum.saturating_add(meta.len());
+        }
+    }
+    sum
+}
+
+pub fn format_mb(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    }
+}
+
+pub fn build_library_entry(path: &Path) -> LibraryEntry {
+    let is_dir = path.is_dir();
+    let kind = media_kind(path);
+    let library_kind = match kind {
+        "image" => "Image",
+        "gif" => "GIF",
+        "web" => "Web",
+        "scene" => "Scene",
+        _ => "Video",
+    };
+    let kind_badge = if is_shader(path) { "Shader" } else { library_kind };
+    let name = entry_name(path);
+    let name_lower = name.to_lowercase();
+    let ext = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+    };
+    let size_bytes = if is_dir {
+        dir_shallow_bytes(path)
+    } else {
+        path.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    let size_label = format_mb(size_bytes);
+    let poster = poster_path(path);
+    let has_poster = poster.is_file();
+    let poster_is_gif = poster
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    let thumb = static_thumb_path(path, &poster);
+    let has_thumb = thumb.is_file();
+    let anim_thumb = animated_thumb_path(path);
+    let has_anim_thumb = anim_thumb.is_file();
+    let workshop_id = crate::workshop_meta::workshop_id_for_path(path);
+    LibraryEntry {
+        path: path.to_path_buf(),
+        name,
+        name_lower,
+        kind,
+        library_kind,
+        kind_badge,
+        ext,
+        is_dir,
+        size_bytes,
+        size_label,
+        poster,
+        has_poster,
+        thumb,
+        has_thumb,
+        poster_is_gif,
+        anim_thumb,
+        has_anim_thumb,
+        workshop_id,
+    }
+}
+
+pub fn build_library_entries(paths: &[PathBuf]) -> Vec<LibraryEntry> {
+    paths.iter().map(|p| build_library_entry(p)).collect()
+}
+
+/// Stable compact 360px JPEG thumbnail path under `posters/thumbs/`.
+/// Decoding 360px JPEGs instead of 1280x720 PNGs or multi-frame `preview.gif`
+/// animations cuts studio RAM by >10x and stops idle GIF animation repaints.
+pub fn static_thumb_path(video: &Path, poster: &Path) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in video
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .as_bytes()
+        .iter()
+        .chain([0u8].iter())
+        .chain(poster.to_string_lossy().to_ascii_lowercase().as_bytes())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    dir().join("posters").join("thumbs").join(format!("{hash:016x}.jpg"))
+}
+
+/// True when `poster` should be cached as a compact 360px static JPEG thumbnail
+/// (any animated GIF preview or any large poster > 64 KiB).
+pub fn needs_static_thumb(poster: &Path) -> bool {
+    let is_gif = poster
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    if is_gif {
+        return true;
+    }
+    poster.metadata().is_ok_and(|m| m.len() > 64 * 1024)
+}
+
+/// Generates a compact 360px static JPEG thumbnail (frame 0 for GIFs) off the UI thread.
+pub fn ensure_static_thumb(video: &Path, poster: &Path) -> Option<PathBuf> {
+    if !poster.is_file() {
+        return None;
+    }
+    let dst = static_thumb_path(video, poster);
+    if dst.is_file() {
+        return Some(dst);
+    }
+    if !needs_static_thumb(poster) {
+        return None;
+    }
+    let parent = dst.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let reader = image::ImageReader::open(poster).ok()?.with_guessed_format().ok()?;
+    let img = reader.decode().ok()?;
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    let max_w = 360u32;
+    let scaled = if w > max_w {
+        let new_h = ((u64::from(h) * u64::from(max_w)) / u64::from(w)).max(1) as u32;
+        img.resize_exact(max_w, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = scaled.to_rgb8();
+    let tmp = dst.with_extension("jpg.tmp");
+    {
+        let mut out = std::fs::File::create(&tmp).ok()?;
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 84);
+        enc.encode_image(&rgb).ok()?;
+    }
+    let _ = std::fs::rename(&tmp, &dst);
+    dst.is_file().then_some(dst)
+}
+
 fn project_title(path: &Path) -> Option<String> {
     use std::sync::{Mutex, OnceLock};
+    static TITLES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Option<String>>>> =
+        OnceLock::new();
+    let titles = TITLES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = titles.lock()
+        && let Some(hit) = map.get(path)
+    {
+        return hit.clone();
+    }
     let dir = if path.is_dir() {
         path.to_path_buf()
     } else {
         path.parent()?.to_path_buf()
     };
-    static TITLES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Option<String>>>> =
-        OnceLock::new();
-    let titles = TITLES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Ok(map) = titles.lock()
         && let Some(hit) = map.get(&dir)
     {
-        return hit.clone();
+        let cloned = hit.clone();
+        drop(map);
+        if let Ok(mut map) = titles.lock() {
+            map.insert(path.to_path_buf(), cloned.clone());
+        }
+        return cloned;
     }
     let title = std::fs::read_to_string(dir.join("project.json"))
         .ok()
@@ -349,6 +538,7 @@ fn project_title(path: &Path) -> Option<String> {
         .filter(|t| !t.is_empty());
     if let Ok(mut map) = titles.lock() {
         map.insert(dir, title.clone());
+        map.insert(path.to_path_buf(), title.clone());
     }
     title
 }
@@ -374,8 +564,26 @@ pub fn light_copy_exists(video: &Path) -> bool {
 /// the engine decoder refuses. Copies made before `setsar=1` therefore do
 /// not count as present and get remade.
 pub fn light_copy_is_playable(dst: &Path) -> bool {
-    if !dst.is_file() {
+    let Ok(meta) = dst.metadata() else {
         return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = (dst.to_path_buf(), meta.len(), stamp);
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<(PathBuf, u64, u64), bool>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(&ok) = map.get(&key)
+    {
+        return ok;
     }
     let mut cmd = std::process::Command::new(crate::ffmpeg::tool("ffprobe"));
     hide_console(&mut cmd);
@@ -392,7 +600,7 @@ pub fn light_copy_is_playable(dst: &Path) -> bool {
         ])
         .arg(dst)
         .output();
-    match out {
+    let ok = match out {
         Ok(o) if o.status.success() => {
             let sar = String::from_utf8_lossy(&o.stdout).trim().to_string();
             // Square sources report 1:1 or no entry at all (N/A).
@@ -401,7 +609,11 @@ pub fn light_copy_is_playable(dst: &Path) -> bool {
         // No answer from ffprobe: assume the copy is fine rather than
         // churning an encode on every apply.
         _ => true,
+    };
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, ok);
     }
+    ok
 }
 
 /// A light copy exists and will actually play.
@@ -2129,12 +2341,20 @@ pub fn poster_path(video: &Path) -> PathBuf {
 }
 
 /// The hover-animated preview thumb (`posters\<stem>.anim.gif`),
-/// generated beside the still poster. `None` until generated.
+/// generated beside the still poster. Includes the WE project folder name so
+/// projects sharing `video.mp4` do not overwrite one another's thumb.
 pub fn animated_thumb_path(video: &Path) -> PathBuf {
     let stem = video
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "wallpaper".into());
+    let stem = match video.parent() {
+        Some(parent) if parent.join("project.json").is_file() => parent
+            .file_name()
+            .map(|name| format!("{}-{stem}", name.to_string_lossy()))
+            .unwrap_or(stem),
+        _ => stem,
+    };
     dir().join("posters").join(format!("{stem}.anim.gif"))
 }
 
@@ -2250,7 +2470,32 @@ pub fn save_workshop_meta(store: &crate::workshop_meta::WorkshopStore) {
 /// `properties` in project.json, sorted by their `order` field (or name),
 /// returned as (name, definition object).
 pub fn web_property_defs(project_dir: &Path) -> Vec<(String, serde_json::Value)> {
-    crate::we_props::property_defs(project_dir)
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<(PathBuf, u64), Vec<(String, serde_json::Value)>>>,
+    > = std::sync::OnceLock::new();
+    let stamp = project_dir
+        .join("project.json")
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = (project_dir.to_path_buf(), stamp);
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock()
+        && let Some(hit) = map.get(&key)
+    {
+        return hit.clone();
+    }
+    let defs = crate::we_props::property_defs(project_dir);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, defs.clone());
+    }
+    defs
 }
 
 /// A WE project file's user properties as string keys for the engine
@@ -2260,13 +2505,14 @@ pub fn web_property_defaults(project_dir: &Path) -> serde_json::Map<String, serd
     crate::we_props::property_defaults(project_dir)
 }
 
-/// The best available preview image for a web project folder: the names
-/// Wallpaper Engine projects ship under (`preview.*`, then the common
-/// alternates), else any image sitting next to the project file.
+/// The best available preview image for a web or scene project folder:
+/// Wallpaper Engine projects ship `preview.jpg` / `preview.gif` / `preview.png`
+/// first; checking `gif` right beside the stills avoids 16 failed stat calls
+/// plus a full `read_dir` scan on every Workshop scene with `preview.gif`.
 pub fn web_preview_image(dir: &Path) -> Option<PathBuf> {
     const STEMS: [&str; 4] = ["preview", "cover", "thumbnail", "screenshot"];
     for stem in STEMS {
-        for ext in ["jpg", "png", "jpeg", "webp"] {
+        for ext in ["jpg", "png", "jpeg", "webp", "gif"] {
             let candidate = dir.join(format!("{stem}.{ext}"));
             if candidate.is_file() {
                 return Some(candidate);
@@ -2522,5 +2768,18 @@ mod settings_tests {
         assert_eq!(recommended_preset("standard", 3), "low");
         // unknown tier reads as modern (the safe default everywhere else)
         assert_eq!(recommended_preset("", 0), "high");
+    }
+
+    #[test]
+    fn static_thumb_paths_are_stable_and_distinct() {
+        assert_eq!(format_mb(0), "");
+        assert_eq!(format_mb(10 * 1_048_576), "10.0 MB");
+
+        let a = static_thumb_path(Path::new(r"F:\w\111"), Path::new(r"F:\w\111\preview.gif"));
+        let a_case = static_thumb_path(Path::new(r"f:\W\111"), Path::new(r"f:\W\111\PREVIEW.GIF"));
+        let b = static_thumb_path(Path::new(r"F:\w\222"), Path::new(r"F:\w\222\preview.gif"));
+        assert_eq!(a, a_case);
+        assert_ne!(a, b);
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("jpg"));
     }
 }
