@@ -46,8 +46,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-setup-x64.exe"><img src="https://img.shields.io/badge/Download_for_Windows-3F8FE8?style=for-the-badge&logo=windows11&logoColor=white" alt="Download the installer"></a>
-  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip"><img src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge" alt="Download the portable zip"></a>
+  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-setup-x64.exe"><img src="https://img.shields.io/badge/Download_for_Windows-3F8FE8?style=for-the-badge&logo=windows11&logoColor=white" alt="Download the installer"></a>
+  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip"><img src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge" alt="Download the portable zip"></a>
 </p>
 
 <p align="center">
@@ -68,11 +68,11 @@
 
 > **Требуется** Windows 10 (версия 2004 или новее) или Windows 11, x64 и графический процессор Direct3D 11. Веб-обои используют WebView2.
 
-Загрузите из [выпуска v0.6.2](https://github.com/pham-noah/rustywallpaper/releases/tag/v0.6.2):
+Загрузите из [выпуска v0.6.3](https://github.com/pham-noah/rustywallpaper/releases/tag/v0.6.3):
 
-| [Установщик](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-setup-x64.exe) | [Zip](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip) |
+| [Установщик](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-setup-x64.exe) | [Zip](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip) |
 |---|---|
-| `rustywallpaper-0.6.2-setup-x64.exe` | `rustywallpaper-0.6.2-x64.zip` |
+| `rustywallpaper-0.6.3-setup-x64.exe` | `rustywallpaper-0.6.3-x64.zip` |
 | Индивидуальная установка на `%LOCALAPPDATA%\Programs\RustyWallpaper`, ярлык меню «Пуск», дополнительный значок на рабочем столе и запись для удаления. Никаких прав администратора. | Разархивируйте куда угодно и запустите `rustywallpaper.exe`. Держите `rustywallpaper.exe` и `rustywallpaper-engine.exe` вместе; студия запускает движок сама. |
 
 > Ваша библиотека и настройки в `%LOCALAPPDATA%\RustyWallpaper` сохраняются после удаления. Двоичные файлы не имеют кодовой подписи, поэтому SmartScreen может один раз спросить.
@@ -139,6 +139,18 @@
 **Диагностика.** `studio.log`, `crash.log` и `glass.log` находятся в `%LOCALAPPDATA%\RustyWallpaper`; В настройках есть **Открыть папку журнала**, а в репозитории есть формы ошибок и проблем с функциями.
 
 </details>
+
+### Новое в версии 0.6.3
+
+- Автономная копия теперь обновляется сама: при запуске ищет новый выпуск и устанавливает его. Настройки → Обновления отключают это; копии, установленные через RustyFiles, обновляет RustyFiles.
+- Веб-обои снова можно перематывать: видео и звук на странице отвечают на Range-запросы, а колесо мыши доходит до страницы под указателем.
+- Страницы настроек складываются в разделы, которые помнят, были ли они открыты, настройка Темы выбирает Система, Тёмная, Светлая или Стекло, а кнопки утапливаются при нажатии.
+- Пустая библиотека предлагает Открыть мастерскую, сайты загрузки и Открыть папку библиотеки, а студия снова открывается на странице, где вы остановились.
+- Ctrl+, открывает настройки, Ctrl+F переводит фокус в поиск открытой страницы, а стрелки с Enter выбирают обои.
+- Удаление обоев из библиотеки оставляет уведомление с Отменить; удалённые файлы хранятся до его закрытия.
+- Исправления сцен: 3D-модели рисуют прозрачные части после непрозрачных, текст стоит там, где его ставит Wallpaper Engine, `systemfont_<family>` загружает установленный шрифт, а частицы следуют значениям следа и размера по умолчанию из Wallpaper Engine.
+- Дневной предел времени работы OLED ставит обои на паузу после заданных вами часов.
+- Тексты интерфейса на упрощённом китайском переписаны целиком.
 
 ### Новое в версии 0.6.2
 
@@ -310,7 +322,7 @@
 
 ## Статус
 
-0.6.2 - текущая версия. Создан и протестирован на Windows 11 x64; на Windows 10 студия возвращается к сплошному окну и еще не запускалась на оборудовании Windows 10. Сообщения об ошибках и запросы на включение приветствуются.
+0.6.3 - текущая версия. Создан и протестирован на Windows 11 x64; на Windows 10 студия возвращается к сплошному окну и еще не запускалась на оборудовании Windows 10. Сообщения об ошибках и запросы на включение приветствуются.
 
 <a id="build"></a>
 ## Сборка
@@ -319,7 +331,7 @@
 cargo build --release
 ```
 
-Получаются `rustywallpaper.exe` (студия, корневой пакет) и `rustywallpaper-engine.exe` (`rustywallpaper-runtime`). `python tools/make_installer.py --version 0.6.2` собирает установщик из этих двух файлов (нужен Inno Setup 6); `python tools/package_addon.py` собирает zip. Параметры студии: `--selector`, `--resident`, `--export-setup` и `--import-setup`; `rustywallpaper-engine.exe --status` печатает сборку и состояние, а `--help` перечисляет команды движка.
+Получаются `rustywallpaper.exe` (студия, корневой пакет) и `rustywallpaper-engine.exe` (`rustywallpaper-runtime`). `python tools/make_installer.py --version 0.6.3` собирает установщик из этих двух файлов (нужен Inno Setup 6); `python tools/package_addon.py` собирает zip. Параметры студии: `--selector`, `--resident`, `--export-setup` и `--import-setup`; `rustywallpaper-engine.exe --status` печатает сборку и состояние, а `--help` перечисляет команды движка.
 
 ## Сообщество
 

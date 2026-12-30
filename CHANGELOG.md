@@ -2,6 +2,18 @@
 
 What changed in each RustyWallpaper release, newest first. The GitHub release page has the same notes, and the app shows them under Preferences → Updates.
 
+## 0.6.3 - 2026-12-30
+
+- A standalone copy now updates itself: at start it checks for a newer release and installs it. Preferences → Updates turns that off; copies installed through RustyFiles update through RustyFiles.
+- Web wallpapers can seek: video and audio inside a page answer Range requests, and mouse wheel turns reach the page under the pointer.
+- The Preferences pages fold into sections that remember whether they were open, a Theme setting picks System, Dark, Light or Glass, and buttons press in when clicked.
+- An empty library offers Browse Workshop, the download sites and Open library folder, and the studio reopens on the page you left.
+- Ctrl+, opens Preferences, Ctrl+F focuses the search on the page in front, and the arrow keys with Enter pick a wallpaper.
+- Removing a wallpaper from the library leaves an Undo toast; the removed files stay until it closes.
+- Scene fixes: 3D models draw see-through parts after solid ones, text sits where Wallpaper Engine puts it, `systemfont_<family>` loads an installed font, and particles follow Wallpaper Engine's trail and size defaults.
+- An OLED on-time limit pauses the wallpaper after the daily hours you set.
+- Simplified Chinese wording rewritten throughout.
+
 ## 0.6.2 - 2026-12-28
 
 - Playback speeds with two decimals like 0.95 apply again instead of failing as an unknown engine command.

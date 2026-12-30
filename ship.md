@@ -31,3 +31,11 @@ at: 2026-12-28
 approve: refs/tags/v0.6.2
 by: Noah
 at: 2026-12-28
+
+approve: version-bump 0.6.3
+by: Noah
+at: 2026-12-30
+
+approve: refs/tags/v0.6.3
+by: Noah
+at: 2026-12-30

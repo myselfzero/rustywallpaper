@@ -46,8 +46,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-setup-x64.exe"><img src="https://img.shields.io/badge/Download_for_Windows-3F8FE8?style=for-the-badge&logo=windows11&logoColor=white" alt="Download the installer"></a>
-  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip"><img src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge" alt="Download the portable zip"></a>
+  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-setup-x64.exe"><img src="https://img.shields.io/badge/Download_for_Windows-3F8FE8?style=for-the-badge&logo=windows11&logoColor=white" alt="Download the installer"></a>
+  <a href="https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip"><img src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge" alt="Download the portable zip"></a>
 </p>
 
 <p align="center">
@@ -68,11 +68,11 @@
 
 > **Necesidades:** Windows 10 (versión 2004 o posterior) o Windows 11, x64 y una GPU Direct3D 11. Los fondos de pantalla web utilizan WebView2.
 
-Descargue desde la [versión v0.6.2](https://github.com/pham-noah/rustywallpaper/releases/tag/v0.6.2):
+Descargue desde la [versión v0.6.3](https://github.com/pham-noah/rustywallpaper/releases/tag/v0.6.3):
 
-| [Instalador](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-setup-x64.exe) | [Zip](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.2/rustywallpaper-0.6.2-x64.zip) |
+| [Instalador](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-setup-x64.exe) | [Zip](https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip) |
 |---|---|
-| `rustywallpaper-0.6.2-setup-x64.exe` | `rustywallpaper-0.6.2-x64.zip` |
+| `rustywallpaper-0.6.3-setup-x64.exe` | `rustywallpaper-0.6.3-x64.zip` |
 | Instalación por usuario en `%LOCALAPPDATA%\Programs\RustyWallpaper`, acceso directo al menú Inicio, icono de escritorio opcional y una entrada de desinstalación. Sin derechos de administrador. | Descomprima en cualquier lugar y ejecute `rustywallpaper.exe`. Mantenga juntos `rustywallpaper.exe` y `rustywallpaper-engine.exe`; el estudio inicia el motor por sí mismo. |
 
 > Su biblioteca y configuración en `%LOCALAPPDATA%\RustyWallpaper` sobreviven a una desinstalación. Los binarios no están firmados en código, por lo que SmartScreen puede preguntar una vez.
@@ -139,6 +139,18 @@ Descargue desde la [versión v0.6.2](https://github.com/pham-noah/rustywallpaper
 **Diagnóstico.** `studio.log`, `crash.log` y `glass.log` se ubican en `%LOCALAPPDATA%\RustyWallpaper`; Las preferencias tienen **Abrir carpeta de registro** y el repositorio incluye formularios de problemas de errores y funciones.
 
 </details>
+
+### Nuevo en 0.6.3
+
+- Una copia independiente ahora se actualiza sola: al iniciar busca una versión más reciente y la instala. Preferencias → Actualizaciones lo desactiva; las copias instaladas desde RustyFiles se actualizan desde RustyFiles.
+- Los fondos web pueden buscar en el tiempo: el vídeo y el audio de una página responden a peticiones Range, y el giro de la rueda del ratón llega a la página bajo el puntero.
+- Las páginas de Preferencias se pliegan en secciones que recuerdan si estaban abiertas, un ajuste de Tema elige Sistema, Oscuro, Claro o Cristal, y los botones se hunden al pulsarlos.
+- Una biblioteca vacía ofrece Explorar Workshop, los sitios de descarga y Abrir carpeta de la biblioteca, y el estudio se reabre en la página donde lo dejaste.
+- Ctrl+, abre Preferencias, Ctrl+F enfoca la búsqueda de la página en pantalla y las flechas con Intro eligen un fondo.
+- Quitar un fondo de la biblioteca deja un aviso con Deshacer; los archivos quedan guardados hasta que se cierra.
+- Correcciones de escenas: los modelos 3D dibujan las partes transparentes después de las opacas, el texto queda donde lo pone Wallpaper Engine, `systemfont_<family>` carga una fuente instalada y las partículas siguen los valores predeterminados de estelas y tamaños de Wallpaper Engine.
+- Un límite diario de horas encendidas OLED pausa el fondo tras las horas que fijes.
+- La redacción de la interfaz en chino simplificado se ha reescrito por completo.
 
 ### Nuevo en 0.6.2
 
@@ -310,7 +322,7 @@ Los puntos de referencia son ejecuciones medidas en la máquina mencionada anter
 
 ## Estado
 
-0.6.2 es la versión actual. Construido y probado en Windows 11 x64; en Windows 10, el estudio vuelve a una ventana sólida y aún no se ha ejecutado en el hardware Windows 10. Los informes de errores y las solicitudes de extracción son bienvenidos.
+0.6.3 es la versión actual. Construido y probado en Windows 11 x64; en Windows 10, el estudio vuelve a una ventana sólida y aún no se ha ejecutado en el hardware Windows 10. Los informes de errores y las solicitudes de extracción son bienvenidos.
 
 <a id="build"></a>
 ## Compilación
@@ -319,7 +331,7 @@ Los puntos de referencia son ejecuciones medidas en la máquina mencionada anter
 cargo build --release
 ```
 
-Produce `rustywallpaper.exe` (el estudio, el paquete raíz) y `rustywallpaper-engine.exe` (`rustywallpaper-runtime`). `python tools/make_installer.py --version 0.6.2` construye el exe de instalación con esos dos binarios (necesita Inno Setup 6); `python tools/package_addon.py` construye el zip. `--selector`, `--resident`, `--export-setup` e `--import-setup` son las opciones del estudio; `rustywallpaper-engine.exe --status` imprime la compilación y el estado y `--help` enumera los comandos del motor.
+Produce `rustywallpaper.exe` (el estudio, el paquete raíz) y `rustywallpaper-engine.exe` (`rustywallpaper-runtime`). `python tools/make_installer.py --version 0.6.3` construye el exe de instalación con esos dos binarios (necesita Inno Setup 6); `python tools/package_addon.py` construye el zip. `--selector`, `--resident`, `--export-setup` e `--import-setup` son las opciones del estudio; `rustywallpaper-engine.exe --status` imprime la compilación y el estado y `--help` enumera los comandos del motor.
 
 ## Comunidad
 
