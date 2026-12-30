@@ -6,6 +6,8 @@
 //! large buffers with a CPU copy, and a frame uploads each buffer's changed range once.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// One buffer holds the uniforms of every pass of most scenes.
@@ -16,6 +18,7 @@ pub(crate) struct UniformArena {
     device: wgpu::Device,
     alignment: u32,
     chunks: RefCell<Vec<Rc<Chunk>>>,
+    shader_modules: RefCell<HashMap<(u64, u64, usize), Rc<wgpu::ShaderModule>>>,
 }
 
 struct Chunk {
@@ -42,11 +45,41 @@ impl UniformArena {
             device: device.clone(),
             alignment: device.limits().min_uniform_buffer_offset_alignment.max(16),
             chunks: RefCell::new(Vec::new()),
+            shader_modules: RefCell::new(HashMap::new()),
         }
     }
 
     pub(crate) const fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    /// Compiles `wgsl` once per distinct source in this arena, avoiding redundant DXC/naga
+    /// compilation when multiple layers or effect passes share identical WGSL.
+    pub(crate) fn shader_module(&self, label: &str, wgsl: &str) -> Rc<wgpu::ShaderModule> {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        wgsl.hash(&mut h1);
+        let mut h2: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in wgsl.as_bytes() {
+            h2 ^= u64::from(*b);
+            h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        }
+        let key = (h1.finish(), h2, wgsl.len());
+        if let Some(module) = self.shader_modules.borrow().get(&key) {
+            return Rc::clone(module);
+        }
+        let module = Rc::new(self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        }));
+        self.shader_modules
+            .borrow_mut()
+            .insert(key, Rc::clone(&module));
+        module
+    }
+
+    /// Releases cached shader module handles once scene pipeline compilation finishes.
+    pub(crate) fn clear_shader_cache(&self) {
+        self.shader_modules.borrow_mut().clear();
     }
 
     /// Returns a block of at least `bytes` bytes.

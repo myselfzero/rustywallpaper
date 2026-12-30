@@ -3885,11 +3885,16 @@ impl SceneRenderer {
                     if slot_idx == 0
                         && !is_compose
                         && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
-                        && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
-                        && let Some(sheet) = parsed_tex.spritesheet.as_ref()
-                        && !sheet.frames.is_empty()
+                        && let Ok(mut parsed_tex) = TexFile::from_bytes(&bytes)
+                        && parsed_tex
+                            .spritesheet
+                            .as_ref()
+                            .is_some_and(|s| !s.frames.is_empty())
                     {
-                        let max_page = sheet
+                        let max_page = parsed_tex
+                            .spritesheet
+                            .as_ref()
+                            .unwrap()
                             .frames
                             .iter()
                             .map(|f| f.image_id as usize)
@@ -3899,12 +3904,20 @@ impl SceneRenderer {
                         let mut pages = Vec::with_capacity(max_page + 1);
                         let mut page_sizes = Vec::with_capacity(max_page + 1);
                         for p in 0..=max_page {
+                            let orig_page_size = parsed_tex
+                                .images
+                                .get(p)
+                                .and_then(|im| im.mipmaps.first())
+                                .filter(|m| {
+                                    m.width > 0 && m.height > 0 && parsed_tex.free_image_format < 0
+                                })
+                                .map(|m| (m.width, m.height));
                             if let Ok(ptex) = GpuTexture::from_tex_image_capped(
                                 gpu,
                                 &parsed_tex,
                                 p,
                                 &format!("{resolved}#page{p}"),
-                                None,
+                                max_uncompressed_tex_dim,
                             ) {
                                 if p == 0 {
                                     if ptex.is_bc_compressed {
@@ -3913,11 +3926,16 @@ impl SceneRenderer {
                                         stats.uncompressed_textures += 1;
                                     }
                                 }
-                                page_sizes.push(ptex.texture_size);
+                                page_sizes.push(orig_page_size.unwrap_or(ptex.natural_size));
                                 pages.push(Arc::new(ptex));
+                            }
+                            if let Some(im) = parsed_tex.images.get_mut(p) {
+                                im.mipmaps.clear();
+                                im.mipmaps.shrink_to_fit();
                             }
                         }
                         if let Some(first_page) = pages.first() {
+                            let sheet = parsed_tex.spritesheet.take().unwrap();
                             base_textures.push(Arc::clone(first_page));
                             let total_duration: f32 = sheet
                                 .frames
@@ -3935,7 +3953,7 @@ impl SceneRenderer {
                                 .insert("SPRITESHEET".to_string(), Value::from(1));
                             spritesheet_pages = pages.clone();
                             spritesheet_anim = Some(SpriteSheetAnim {
-                                frames: sheet.frames.clone(),
+                                frames: sheet.frames,
                                 total_duration: total_duration.max(1.0 / 30.0),
                                 page_sizes,
                                 frame_override: Cell::new(None),
@@ -5098,6 +5116,7 @@ impl SceneRenderer {
                 DynamicAssetTemplate::Particle(_) => false,
             });
 
+        uniform_arena.clear_shader_cache();
         Ok(Self {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
@@ -8783,11 +8802,16 @@ fn load_dynamic_asset_template(
         if let Some(tex_ref) = tex_slot {
             if slot_idx == 0
                 && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
-                && let Ok(parsed_tex) = TexFile::from_bytes(&bytes)
-                && let Some(sheet) = parsed_tex.spritesheet.as_ref()
-                && !sheet.frames.is_empty()
+                && let Ok(mut parsed_tex) = TexFile::from_bytes(&bytes)
+                && parsed_tex
+                    .spritesheet
+                    .as_ref()
+                    .is_some_and(|s| !s.frames.is_empty())
             {
-                let max_page = sheet
+                let max_page = parsed_tex
+                    .spritesheet
+                    .as_ref()
+                    .unwrap()
                     .frames
                     .iter()
                     .map(|f| f.image_id as usize)
@@ -8797,6 +8821,14 @@ fn load_dynamic_asset_template(
                 let mut pages = Vec::with_capacity(max_page + 1);
                 let mut page_sizes = Vec::with_capacity(max_page + 1);
                 for p in 0..=max_page {
+                    let orig_page_size = parsed_tex
+                        .images
+                        .get(p)
+                        .and_then(|im| im.mipmaps.first())
+                        .filter(|m| {
+                            m.width > 0 && m.height > 0 && parsed_tex.free_image_format < 0
+                        })
+                        .map(|m| (m.width, m.height));
                     if let Ok(ptex) = GpuTexture::from_tex_image_capped(
                         gpu,
                         &parsed_tex,
@@ -8809,11 +8841,16 @@ fn load_dynamic_asset_template(
                         } else {
                             stats.uncompressed_textures += 1;
                         }
-                        page_sizes.push(ptex.texture_size);
+                        page_sizes.push(orig_page_size.unwrap_or(ptex.natural_size));
                         pages.push(Arc::new(ptex));
+                    }
+                    if let Some(im) = parsed_tex.images.get_mut(p) {
+                        im.mipmaps.clear();
+                        im.mipmaps.shrink_to_fit();
                     }
                 }
                 if !pages.is_empty() {
+                    let sheet = parsed_tex.spritesheet.take().unwrap();
                     let total_duration: f32 = sheet
                         .frames
                         .iter()
@@ -8828,7 +8865,7 @@ fn load_dynamic_asset_template(
                     base_textures.push(Arc::clone(&pages[0]));
                     spritesheet_pages = pages.clone();
                     spritesheet_anim = Some(SpriteSheetAnim {
-                        frames: sheet.frames.clone(),
+                        frames: sheet.frames,
                         total_duration,
                         page_sizes,
                         frame_override: Cell::new(None),
@@ -10543,14 +10580,8 @@ fn build_compiled_pass(
         }
     }
 
-    let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&format!("vs-{label}")),
-        source: wgpu::ShaderSource::Wgsl(vs_meta.wgsl.clone().into()),
-    });
-    let fs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&format!("fs-{label}")),
-        source: wgpu::ShaderSource::Wgsl(fs_meta.wgsl.clone().into()),
-    });
+    let vs_module = uniforms.shader_module(&format!("vs-{label}"), &vs_meta.wgsl);
+    let fs_module = uniforms.shader_module(&format!("fs-{label}"), &fs_meta.wgsl);
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(&format!("pl-{label}")),
@@ -11774,7 +11805,7 @@ fn preload_scene_textures_parallel(
     let worker_count = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
-        .min(8)
+        .min(4)
         .min(jobs.len());
     type PreloadedTex = (Vec<String>, String, Arc<GpuTexture>);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -11790,16 +11821,17 @@ fn preload_scene_textures_parallel(
                         break;
                     }
                     let (ref aliases, ref canonical, ref resolved) = jobs[i];
-                    // Drop the raw bytes as soon as the texture is parsed so only the decoded
-                    // mip payloads of in-flight jobs stay resident.
-                    let tf = {
-                        let Some(bytes) = assets.read_bytes(resolved) else {
-                            continue;
-                        };
-                        let Ok(tf) = TexFile::from_bytes(&bytes) else {
-                            continue;
-                        };
-                        tf
+                    // Inspect the ~50-byte .tex header directly against the borrowed .pkg slice
+                    // before any LZ4 decompression so spritesheets, GIFs and embedded MP4s are
+                    // skipped without double-decoding or cloning raw bytes.
+                    let tf = assets.with_bytes(resolved, |bytes| {
+                        if !TexFile::is_preloadable_single_image(bytes) {
+                            return None;
+                        }
+                        TexFile::from_bytes(bytes).ok()
+                    });
+                    let Some(Some(tf)) = tf else {
+                        continue;
                     };
                     // Leave embedded MP4 video streams (COM STA Media Foundation) and
                     // spritesheets for the main layer loader.

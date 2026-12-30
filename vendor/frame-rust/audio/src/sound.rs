@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use std::time::Instant;
 
@@ -62,7 +63,7 @@ struct ActiveSoundLayer {
 
 /// Picks what a layer plays next, and when.
 struct TrackCycle {
-    tracks: Vec<Vec<u8>>,
+    tracks: Arc<[Vec<u8>]>,
     /// Pause between plays in seconds; `(0.0, 0.0)` for looping layers with several tracks.
     delay_range: (f32, f32),
     /// Seconds left before the next play, once the current track has ended.
@@ -71,7 +72,7 @@ struct TrackCycle {
 }
 
 impl TrackCycle {
-    fn new(tracks: Vec<Vec<u8>>, delay_range: (f32, f32), seed: u64) -> Self {
+    fn new(tracks: Arc<[Vec<u8>]>, delay_range: (f32, f32), seed: u64) -> Self {
         Self {
             tracks,
             delay_range,
@@ -131,7 +132,7 @@ fn append_track(player: &Player, bytes: &[u8], repeat: bool, layer: &str) -> boo
 }
 
 struct TriggerableSoundLayer {
-    tracks: Vec<Vec<u8>>,
+    tracks: Arc<[Vec<u8>]>,
     base_volume: f32,
     next_track: usize,
 }
@@ -203,12 +204,13 @@ impl SceneSoundPlayer {
             if spec.tracks.is_empty() {
                 continue;
             }
+            let tracks: Arc<[Vec<u8>]> = spec.tracks.into();
             let base_volume = spec.volume.clamp(0.0, 1.0);
             if spec.start_silent {
                 triggerable.insert(
                     spec.name,
                     TriggerableSoundLayer {
-                        tracks: spec.tracks,
+                        tracks,
                         base_volume,
                         next_track: 0,
                     },
@@ -222,17 +224,17 @@ impl SceneSoundPlayer {
             // Looping one track is gapless; anything that has to choose goes through a cycle.
             let mut cycle = match spec.mode {
                 SoundPlaybackMode::Random => Some(spec.delay_range),
-                SoundPlaybackMode::Loop if spec.tracks.len() > 1 => Some((0.0, 0.0)),
+                SoundPlaybackMode::Loop if tracks.len() > 1 => Some((0.0, 0.0)),
                 SoundPlaybackMode::Loop | SoundPlaybackMode::Single => None,
             }
             .map(|delay| {
                 let layer_seed = (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                TrackCycle::new(spec.tracks.clone(), delay, seed ^ layer_seed)
+                TrackCycle::new(Arc::clone(&tracks), delay, seed ^ layer_seed)
             });
             let first = cycle.as_mut().map_or(0, TrackCycle::pick);
             let repeat = cycle.is_none() && matches!(spec.mode, SoundPlaybackMode::Loop);
 
-            if append_track(&player, &spec.tracks[first], repeat, &spec.name) {
+            if append_track(&player, &tracks[first], repeat, &spec.name) {
                 layers.push(ActiveSoundLayer {
                     player,
                     base_volume,
@@ -241,7 +243,7 @@ impl SceneSoundPlayer {
                 triggerable.insert(
                     spec.name,
                     TriggerableSoundLayer {
-                        tracks: spec.tracks,
+                        tracks,
                         base_volume,
                         next_track: 0,
                     },

@@ -130,44 +130,47 @@ impl SceneAssetSource {
         props
     }
 
-    /// Reads raw bytes for a virtual path (e.g. `"scene.json"`, `"materials/bg.tex"`).
-    ///
-    /// Rejects path traversal segments (`..`) to prevent escaping the scene or WE asset roots.
-    #[must_use]
-    pub fn read_bytes(&self, virtual_path: &str) -> Option<Vec<u8>> {
+    /// Borrows raw bytes for a virtual path without cloning when backed by an in-memory `.pkg`.
+    /// Falls back to reading loose files from disk only when absent from the archive.
+    pub fn with_bytes<R>(&self, virtual_path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let norm = normalize_virtual_path(virtual_path)?;
 
-        // 1. Scene .pkg archive (case-insensitive match as Windows/WE paths can vary in case).
         if let Some(pkg) = &self.pkg {
             if let Some(bytes) = pkg.get_bytes(&norm) {
-                return Some(bytes.to_vec());
+                return Some(f(bytes));
             }
             if let Some(entry) = pkg
                 .entries()
                 .iter()
                 .find(|e| e.normalized_path.eq_ignore_ascii_case(&norm))
             {
-                return Some(pkg.entry_bytes(entry).to_vec());
+                return Some(f(pkg.entry_bytes(entry)));
             }
         }
 
-        // 2. Loose scene directory.
         if let Some(dir) = &self.scene_dir
             && let Some(full) = find_asset_file(dir, &norm)
             && let Ok(bytes) = fs::read(&full)
         {
-            return Some(bytes);
+            return Some(f(&bytes));
         }
 
-        // 3. User's local Steam WE assets/ directory.
         if let Some(we_dir) = &self.we_assets_dir
             && let Some(full) = find_asset_file(we_dir, &norm)
             && let Ok(bytes) = fs::read(&full)
         {
-            return Some(bytes);
+            return Some(f(&bytes));
         }
 
         None
+    }
+
+    /// Reads raw bytes for a virtual path (e.g. `"scene.json"`, `"materials/bg.tex"`).
+    ///
+    /// Rejects path traversal segments (`..`) to prevent escaping the scene or WE asset roots.
+    #[must_use]
+    pub fn read_bytes(&self, virtual_path: &str) -> Option<Vec<u8>> {
+        self.with_bytes(virtual_path, |bytes| bytes.to_vec())
     }
 
     /// Reads a UTF-8 text asset (strips optional UTF-8 BOM).
