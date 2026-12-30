@@ -1318,6 +1318,55 @@ impl Studio {
             }),
         );
 
+        // Startup: show what the switch turns on. The taskbar corner is drawn as
+        // the system draws it (clock, tray chevron, our icon last) so the page
+        // says where the app shows up without explaining it.
+        let startup_preview = {
+            let tray_icon = match crate::brand::mark() {
+                Some(m) => img(m).size(px(18.)).into_any_element(),
+                None => glyph(IC[12], 16., p.accent),
+            };
+            let taskbar = h_flex()
+                .w_full()
+                .h(px(44.))
+                .px_3()
+                .gap_3()
+                .items_center()
+                .justify_end()
+                .rounded(px(8.))
+                .bg(p.content_bg)
+                .border_1()
+                .border_color(p.border)
+                // Windows' corner, left to right: the hidden-icons chevron, the
+                // tray icons it holds, then the clock last.
+                .child(glyph('\u{E70E}', 11., p.text_secondary))
+                .child(
+                    div()
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .bg(p.tile_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(tray_icon),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("21:04"),
+                );
+            Self::pref_wide_card(
+                &p,
+                IC[12],
+                crate::i18n::t("What starts with Windows"),
+                "The tray icon and the engine. After you sign in, your last wallpaper is back, ready to switch.",
+                vec![taskbar.into_any_element()],
+            )
+        };
+
         let hk_field_row = |label: &str, field: &str, state: Entity<InputState>| {
             h_flex()
                 .w_full()
@@ -2354,7 +2403,7 @@ impl Studio {
         let mut pause = vec![pause_apps_card];
         pause.extend(self.perf_pause_rule_cards(cx));
         page_cards[slot("pause")] = pause;
-        page_cards[slot("startup")] = vec![startup_card];
+        page_cards[slot("startup")] = vec![startup_preview, startup_card];
         let mut updates_cards = vec![update_card];
         if let Some(card) = update_auto_card {
             updates_cards.push(card);
@@ -2475,7 +2524,9 @@ impl Studio {
                         .w_full()
                         .gap_3()
                         .items_center()
-                        .px_3()
+                        // Same 16px inset as the card bodies below, so the icon
+                        // tiles line up in one column.
+                        .px_4()
                         .py_2()
                         .rounded(px(10.))
                         .cursor_pointer()
@@ -2504,13 +2555,17 @@ impl Studio {
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .child(crate::i18n::t(page.name).to_string()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .whitespace_normal()
-                                        .child(crate::i18n::t(page.blurb).to_string()),
-                                ),
+                                // No blurb: no empty line under the name, which
+                                // otherwise pushed the heading off the tile's centre.
+                                .when(!page.blurb.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .whitespace_normal()
+                                            .child(crate::i18n::t(page.blurb).to_string()),
+                                    )
+                                }),
                         )
                         // The chevron picks up the accent while the row is under the
                         // pointer, so a fold header reads as one control, not a label

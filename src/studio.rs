@@ -161,6 +161,9 @@ pub(crate) enum UndoAction {
     Settings(crate::state::Settings),
     /// The playlist list before a delete / clear / item removal.
     Playlists(Vec<crate::state::PlaylistDoc>),
+    /// A library removal: each (original, trashed) pair still sits in the
+    /// trash batch, and `fav` is the favourite entry it was, if any.
+    Files { moved: Vec<(PathBuf, PathBuf)>, fav: Option<PathBuf> },
 }
 
 /// The live Undo behind the toast of the last destructive action.
@@ -839,6 +842,9 @@ impl Studio {
             })
             .detach();
         }
+        // A trash batch only lives as long as the Undo toast that offers it; anything
+        // left here is from a session that ended before its window closed.
+        let _ = std::fs::remove_dir_all(state::dir().join("trash"));
         let mut settings0 = load_settings();
         let saved_last_page = layout::saved_page(settings0.last_page);
         // the app icon the windows and tray wear from the first frame
@@ -3153,7 +3159,18 @@ impl Studio {
             .as_ref()
             .is_some_and(|u| now.saturating_duration_since(u.at) >= UNDO_WINDOW_MS);
         if undo_expired {
-            self.undo = None;
+            // The Undo window is over: the trash batch of a file removal goes too.
+            if let Some(u) = self.undo.take()
+                && let UndoAction::Files { moved, .. } = u.action
+            {
+                for (_, trashed) in moved {
+                    if trashed.is_dir() {
+                        let _ = std::fs::remove_dir_all(&trashed);
+                    } else {
+                        let _ = std::fs::remove_file(&trashed);
+                    }
+                }
+            }
         }
         self.toasts.len() != before || undo_expired
     }
@@ -3193,6 +3210,21 @@ impl Studio {
                 self.playlist_sync_form();
                 let lists = self.playlists.clone();
                 crate::state::save_playlists(&lists);
+            }
+            UndoAction::Files { moved, fav } => {
+                for (orig, trashed) in moved.into_iter().rev() {
+                    if let Some(parent) = orig.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::rename(&trashed, &orig);
+                }
+                if let Some(fav) = fav
+                    && !self.favorites.contains(&fav)
+                {
+                    self.favorites.push(fav);
+                    state::save_favorite_paths(&self.favorites);
+                }
+                self.refresh(cx);
             }
         }
         self.toast(crate::i18n::t("Undone"), cx);
@@ -3377,7 +3409,6 @@ impl Studio {
         let p = self.p;
         let fav = self.is_favorite(&video);
         let name = crate::file_name(&video.to_string_lossy());
-        let armed = self.ctx_armed == Some(idx);
         // One menu row. `verb` names the action; the click handler is
         // built per-row so each captures its own idx/path.
         let row = |id: &'static str,
@@ -3465,14 +3496,11 @@ impl Studio {
                             this.reset_wallpaper_props(cx);
                         }
                         "remove" => {
-                            if this.ctx_armed == Some(idx) {
-                                this.ctx_menu = None;
-                                this.ctx_armed = None;
-                                this.remove_from_library(&video, cx);
-                            } else {
-                                this.ctx_armed = Some(idx);
-                                cx.notify();
-                            }
+                            // One click: the removal is undoable from its toast for a
+                            // few seconds, so the old click-again step is gone.
+                            this.ctx_menu = None;
+                            this.ctx_armed = None;
+                            this.remove_from_library(&video, cx);
                         }
                         _ => {}
                     }
@@ -3545,11 +3573,7 @@ impl Studio {
             ))
             .child(row(
                 "ctx-remove",
-                if armed {
-                    crate::i18n::tf("Click again to delete {name}", &[("name", format!("{}", name))])
-                } else {
-                    crate::i18n::tf("Remove {name} from library", &[("name", format!("{}", name))])
-                },
+                crate::i18n::tf("Remove {name} from library", &[("name", format!("{}", name))]),
                 true,
                 "remove",
                 cx,
@@ -5036,33 +5060,65 @@ impl Studio {
             cx.notify();
             return;
         }
-        if path.is_dir() {
-            let _ = std::fs::remove_dir_all(path);
-        } else if let Some(folder) = state::shader_folder(path) {
+        // Everything this entry owns goes into a trash batch first (the entry, its
+        // poster, the lighter copy), so the Undo toast can put it back where it
+        // was; the batch is deleted when the Undo window closes.
+        let mut targets: Vec<PathBuf> = vec![path.to_path_buf()];
+        if let Some(folder) = state::shader_folder(path) {
             // The shader and its helpers.
-            let _ = std::fs::remove_dir_all(folder);
-        } else {
-            let _ = std::fs::remove_file(path);
+            if folder != path {
+                targets = vec![folder.to_path_buf()];
+            }
         }
         match crate::state::media_kind(path) {
             "video" => {
-                let _ = std::fs::remove_file(poster_path(path));
+                targets.push(poster_path(path));
                 // The light copy belongs to this wallpaper; it goes with it.
-                let _ = std::fs::remove_file(crate::state::light_path_for(path));
+                targets.push(crate::state::light_path_for(path));
             }
             "web" | "scene" => {
-                // The generated globe poster; a project's own preview left
-                // with its folder.
-                let _ = std::fs::remove_file(crate::state::poster_path(path));
+                // The generated globe poster; a project's own preview lives in
+                // its folder and moves with it.
+                targets.push(crate::state::poster_path(path));
             }
             _ => {}
         }
-        if let Some(pos) = self.favorites.iter().position(|p| p == path) {
-            self.favorites.remove(pos);
-            state::save_favorite_paths(&self.favorites);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let batch = state::dir()
+            .join("trash")
+            .join(format!("{stamp}-{}", std::process::id()));
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (i, src) in targets.iter().enumerate() {
+            if !src.exists() {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&batch);
+            let name = format!("{i}-{}", src.file_name().unwrap_or_default().to_string_lossy());
+            let to = batch.join(name);
+            if std::fs::rename(src, &to).is_ok() {
+                moved.push((src.clone(), to));
+            } else if src.is_dir() {
+                let _ = std::fs::remove_dir_all(src);
+            } else {
+                let _ = std::fs::remove_file(src);
+            }
         }
+        let removed_fav = self.favorites.iter().position(|p| p == path).map(|pos| {
+            let fav = self.favorites.remove(pos);
+            state::save_favorite_paths(&self.favorites);
+            fav
+        });
         self.refresh(cx);
-        self.toast(crate::i18n::t("Removed from library"), cx);
+        let name = crate::file_name(&path.to_string_lossy());
+        let label = crate::i18n::tf("Removed {name} from the library", &[("name", name)]);
+        self.arm_undo(
+            label,
+            UndoAction::Files { moved, fav: removed_fav },
+            cx,
+        );
         cx.notify();
     }
 
