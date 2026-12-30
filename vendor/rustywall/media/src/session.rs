@@ -1190,6 +1190,10 @@ impl VideoSession {
         self.shared.changed.set();
     }
 
+    pub fn presents_count(&self) -> u64 {
+        self.shared.counters.presents.load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self, gpu: bool) -> Json {
         if gpu
             && self

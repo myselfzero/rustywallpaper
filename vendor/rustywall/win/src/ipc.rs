@@ -105,13 +105,35 @@ fn reset_overlapped(overlapped: &mut OVERLAPPED, event: HANDLE) {
         ..Default::default()
     };
 }
+fn command_timeout_ms(verb: &str) -> u32 {
+    // Scene/video/assignment loads decompress .pkg archives and compile shaders; give
+    // mutating media commands a wider ceiling while keeping quick status queries snappy.
+    match verb {
+        "set-scene"
+        | "assign"
+        | "start"
+        | "scene-properties"
+        | "scene-options"
+        | "set-video"
+        | "set-web"
+        | "set-image"
+        | "set-gif"
+        | "monitor-mode"
+        | "playlist"
+        | "next"
+        | "previous" => 20_000,
+        _ => 5_000,
+    }
+}
+
 fn finish_overlapped(
     pipe: HANDLE,
     event: HANDLE,
     overlapped: &mut OVERLAPPED,
     action: &str,
+    timeout_ms: u32,
 ) -> Result<u32> {
-    if unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 5000) }
+    if unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, timeout_ms) }
         != WAIT_OBJECT_0
     {
         unsafe {
@@ -137,6 +159,7 @@ fn finish_io(
     overlapped: &mut OVERLAPPED,
     issued: windows::core::Result<()>,
     action: &str,
+    timeout_ms: u32,
 ) -> Result<u32> {
     match issued {
         Ok(()) => {
@@ -148,7 +171,7 @@ fn finish_io(
             Ok(bytes)
         }
         Err(error) if error_win32(&error) == 997 => {
-            finish_overlapped(pipe, event, overlapped, action)
+            finish_overlapped(pipe, event, overlapped, action, timeout_ms)
         }
         Err(error) => Err(win32_error("IPC I/O", error_win32(&error))),
     }
@@ -157,7 +180,8 @@ fn finish_io(
 pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
     let payload = command.json().dump();
     require(payload.len() <= MESSAGE_LIMIT, "IPC size")?;
-    let availability_end = Instant::now() + Duration::from_secs(5);
+    let timeout_ms = command_timeout_ms(&command.verb);
+    let availability_end = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let pipe = loop {
         if unsafe { WaitNamedPipeW(windows::core::PCWSTR(identity.pipe.as_ptr()), 100) }.as_bool() {
             let opened = unsafe {
@@ -226,6 +250,7 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         &mut overlapped,
         write,
         "IPC completion",
+        timeout_ms,
     )?;
     event.reset();
     reset_overlapped(&mut overlapped, event.get());
@@ -237,6 +262,7 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         &mut overlapped,
         read,
         "IPC completion",
+        timeout_ms,
     )?;
     let text = String::from_utf8_lossy(&response[..size as usize]).to_string();
     Json::parse(&text).map_err(|_| Error::new("invalid IPC reply"))

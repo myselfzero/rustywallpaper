@@ -819,10 +819,9 @@ impl DesktopWidgetsController {
                     );
                 }
                 if !win.visible {
-                    // Fresh entrance on every show (add/duplicate/enable/
-                    // boot/re-show), not just the first: get_or_insert
-                    // froze re-shows at alpha computed from a stale born_at.
-                    win.born_at = Some(Instant::now());
+                    // Only run the 220ms 60Hz spawn entrance animation the first time this
+                    // widget appears, not on every fullscreen hide/unhide toggle.
+                    win.born_at.get_or_insert_with(Instant::now);
                 }
                 win.visible = true;
                 win.last_px_rect = px_rect;

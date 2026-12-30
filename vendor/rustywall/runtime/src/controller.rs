@@ -195,60 +195,68 @@ fn json_to_serde(value: &Json) -> serde_json::Value {
     }
 }
 
-fn saved_scene_props(targets: &[Target]) -> BTreeMap<String, serde_json::Value> {
-    let mut props = BTreeMap::new();
-    let Some(dir) = targets
-        .iter()
-        .find(|t| t.kind == "scene")
-        .map(|t| std::path::PathBuf::from(&t.assignment.path))
-    else {
-        return props;
+fn saved_scene_props_map(
+    targets: &[Target],
+) -> BTreeMap<String, BTreeMap<String, serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    let Ok(directory) = paths::data_directory() else {
+        return map;
     };
-    let key = std::fs::canonicalize(&dir)
-        .unwrap_or_else(|_| dir.clone())
-        .to_string_lossy()
-        .into_owned();
-    if let Ok(directory) = paths::data_directory() {
-        if let Ok(text) = std::fs::read_to_string(directory.join("web-props.json")) {
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(over) = doc.get(&key).and_then(|v| v.as_object()) {
-                    for (name, value) in over {
-                        props.insert(name.clone(), value.clone());
-                    }
-                }
+    let Ok(text) = std::fs::read_to_string(directory.join("web-props.json")) else {
+        return map;
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return map;
+    };
+    for target in targets.iter().filter(|t| t.kind == "scene") {
+        let key = crate::scene::canonical_scene_key(std::path::Path::new(&target.assignment.path));
+        if map.contains_key(&key) {
+            continue;
+        }
+        if let Some(over) = doc.get(&key).and_then(|v| v.as_object()) {
+            let props: BTreeMap<String, serde_json::Value> = over
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if !props.is_empty() {
+                map.insert(key, props);
             }
         }
     }
-    props
+    map
 }
 
 /// Scene-option edits saved by the studio (`scene-options.json`), keyed by
-/// the scene folder's canonical path. Applied on cold start and on restart.
-fn saved_scene_options(targets: &[Target]) -> BTreeMap<String, serde_json::Value> {
-    let mut options = BTreeMap::new();
-    let Some(dir) = targets
-        .iter()
-        .find(|t| t.kind == "scene")
-        .map(|t| std::path::PathBuf::from(&t.assignment.path))
-    else {
-        return options;
+/// each scene folder's canonical path. Applied on cold start and on restart.
+fn saved_scene_options_map(
+    targets: &[Target],
+) -> BTreeMap<String, BTreeMap<String, serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    let Ok(directory) = paths::data_directory() else {
+        return map;
     };
-    let key = std::fs::canonicalize(&dir)
-        .unwrap_or_else(|_| dir.clone())
-        .to_string_lossy()
-        .into_owned();
-    if let Ok(directory) = paths::data_directory() {
-        if let Ok(text) = std::fs::read_to_string(directory.join("scene-options.json")) {
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(over) = doc.get(&key).and_then(|v| v.as_object()) {
-                    for (name, value) in over {
-                        options.insert(name.clone(), value.clone());
-                    }
-                }
+    let Ok(text) = std::fs::read_to_string(directory.join("scene-options.json")) else {
+        return map;
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return map;
+    };
+    for target in targets.iter().filter(|t| t.kind == "scene") {
+        let key = crate::scene::canonical_scene_key(std::path::Path::new(&target.assignment.path));
+        if map.contains_key(&key) {
+            continue;
+        }
+        if let Some(over) = doc.get(&key).and_then(|v| v.as_object()) {
+            let options: BTreeMap<String, serde_json::Value> = over
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if !options.is_empty() {
+                map.insert(key, options);
             }
         }
     }
-    options
+    map
 }
 
 /// The web property edits saved by the studio (`web-props.json`) and the
@@ -413,11 +421,11 @@ pub(crate) struct Controller {
     /// wgpu scene wallpaper session (frame-render swapchains on the output hosts).
     pub(crate) scene: Option<crate::scene::SceneSession>,
     pub(crate) scene_lost_at: Option<Instant>,
-    /// User-property edits last sent for scene wallpapers; applied to the
-    /// renderer on start and on every reload.
-    pub(crate) scene_props: BTreeMap<String, serde_json::Value>,
-    /// Scene options last sent for the scene wallpaper (scene-options.json).
-    pub(crate) scene_options: BTreeMap<String, serde_json::Value>,
+    /// User-property edits keyed by canonical scene path so edits for one scene never leak
+    /// onto another scene or force a duplicate post-start reload.
+    pub(crate) scene_props: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// Scene options keyed by canonical scene path (scene-options.json).
+    pub(crate) scene_options: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     /// Coverage rests while a still scene sits parked (see `refresh_scene_coverage_rest`).
     pub(crate) scene_rest: crate::scene::SceneRest,
     /// User-property edits last sent for web wallpapers; re-applied when a
@@ -999,6 +1007,24 @@ impl Controller {
                     self.boot_boost_until.is_some(),
                 ));
             }
+            if let Some(scene) = &mut self.scene {
+                let target_fps = self
+                    .targets
+                    .iter()
+                    .filter(|t| t.dynamic && t.kind == "scene")
+                    .map(|t| t.assignment.settings.fps_cap)
+                    .filter(|&cap| cap > 0)
+                    .max()
+                    .unwrap_or(self.config.settings.fps_cap);
+                let adaptive_cap = self.adaptive_profile.adaptive_fps_cap;
+                let fps = match (target_fps, adaptive_cap) {
+                    (a, b) if a > 0 && b > 0 => a.min(b),
+                    (a, _) if a > 0 => a,
+                    (_, b) if b > 0 => b,
+                    _ => 30,
+                };
+                scene.set_fps_cap(fps);
+            }
         }
     }
 
@@ -1119,11 +1145,7 @@ impl Controller {
             return 0.0;
         }
         if let Some(ref media) = self.media {
-            let snap = media.snapshot(false);
-            let presents = snap
-                .get("counters")
-                .and_then(|c| c.num_field("presents"))
-                .unwrap_or(0.0) as u64;
+            let presents = media.presents_count();
             let now = Instant::now();
             if let Some((prev_p, prev_t)) = self.wallpaper_fps_sample {
                 let dt = now.duration_since(prev_t).as_secs_f32();
@@ -2205,14 +2227,17 @@ impl Controller {
             web.set_muted(self.config.settings.audio.muted);
         }
         if let Some(scene) = &mut self.scene {
-            let any_local = self
-                .targets
-                .iter()
-                .any(|t| t.kind == "scene" && (t.local_mask != 0 || t.released));
+            // Scope per-monitor fullscreen/app-rule gates to each monitor surface instead
+            // of pausing every monitor when only one display is blocked.
+            scene.set_covered(
+                self.targets
+                    .iter()
+                    .filter(|target| target.shows("scene"))
+                    .map(|target| target.hidden || target.local_mask != 0 || target.released),
+            );
             let paused = !self.config.active
                 || self.hibernated
                 || global != 0
-                || any_local
                 || self
                     .policy
                     .has(PAUSED | SUSPENDING | LOCKED | SAVER | REMOTE | policy::DISPLAY_OFF);
@@ -2991,7 +3016,7 @@ impl Controller {
                 self.targets
                     .iter()
                     .filter(|target| target.shows("scene"))
-                    .map(|target| target.hidden),
+                    .map(|target| target.hidden || target.local_mask != 0 || target.released),
             );
         }
         let mut web_outputs = self
@@ -3164,6 +3189,8 @@ impl Controller {
                 leases,
                 if accepted {
                     CoverageState::Covered
+                } else if snapshot.complete {
+                    snapshot.result.state
                 } else {
                     CoverageState::Unknown
                 },
@@ -3224,10 +3251,9 @@ impl Controller {
             self.memory_transitions += 1;
             self.gate_dirty = true;
         }
-        // Periodic idle trim: a long-running engine otherwise holds
-        // its warm-up footprint (decoder pools, arena capacity)
-        // forever. Media trim + working-set trim only touch cold
-        // pages; gate on 60s so a busy tick never double-trims.
+        // Periodic idle trim: only ask the video decoder pool to drop unused
+        // staging surfaces. Calling EmptyWorkingSet every 60 s during active
+        // playback evicts hot code/GPU driver pages and triggers page-fault storms.
         let trim_due = self
             .last_idle_trim_at
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60));
@@ -3236,7 +3262,6 @@ impl Controller {
             if let Some(media) = &self.media {
                 media.trim_memory();
             }
-            rustywall_win::process::trim_working_set();
         }
     }
 
@@ -3372,11 +3397,6 @@ impl Controller {
         restore_untargeted: bool,
     ) -> Result<()> {
         self.stop_domain();
-        // Evict the old domain's pages before the new one allocates:
-        // without this, peak commit grows ~11 MB per mode switch
-        // (measured) as fresh pools land beside not-yet-reclaimed
-        // ones. EmptyWorkingSet is cheap and only touches cold pages.
-        rustywall_win::process::trim_working_set();
         if self.policy.has(policy::RESOURCE_PRESSURE) {
             self.enter_resource_fallback("system low-memory state; static poster required");
             self.attach_tray();
@@ -3635,22 +3655,29 @@ impl Controller {
         }
         let any_scene_target = self.targets.iter().any(|t| t.dynamic && t.kind == "scene");
         if any_scene_target {
-            // Scene overrides saved by the studio key by the scene folder's
-            // canonical path in the same web-props.json.
-            if self.scene_props.is_empty() {
-                self.scene_props = saved_scene_props(&self.targets);
+            // Merge persisted overrides/options for each active scene path with any in-memory
+            // edits so SceneSession::start builds every scene once with its final settings.
+            let mut merged_props = saved_scene_props_map(&self.targets);
+            for (k, v) in &self.scene_props {
+                merged_props.insert(k.clone(), v.clone());
             }
-            if self.scene_options.is_empty() {
-                self.scene_options = saved_scene_options(&self.targets);
+            let mut merged_options = saved_scene_options_map(&self.targets);
+            for (k, v) in &self.scene_options {
+                merged_options.insert(k.clone(), v.clone());
             }
-            match crate::scene::SceneSession::start(&self.config, &self.targets) {
-                Ok(mut scene) => {
-                    if !self.scene_props.is_empty() {
-                        scene.apply_user_properties(self.scene_props.clone());
-                    }
-                    if !self.scene_options.is_empty() {
-                        scene.apply_scene_options(self.scene_options.clone());
-                    }
+            let render_scale_pct = self
+                .adaptive_profile
+                .render_scale_pct
+                .min(self.config.settings.behavior.render_scale_pct.max(50));
+            match crate::scene::SceneSession::start(
+                &self.config,
+                &self.targets,
+                &merged_props,
+                &merged_options,
+                render_scale_pct,
+                self.adaptive_profile.adaptive_fps_cap,
+            ) {
+                Ok(scene) => {
                     self.scene = Some(scene);
                     self.scene_rest.reset();
                     for target in &mut self.targets {
@@ -4503,9 +4530,25 @@ impl Controller {
                     .iter()
                     .map(|(k, v)| (k.clone(), json_to_serde(v)))
                     .collect();
-                self.scene_props = props.clone();
+                let target_key = if !command.path.is_empty() {
+                    Some(crate::scene::canonical_scene_key(std::path::Path::new(
+                        &command.path,
+                    )))
+                } else {
+                    self.targets
+                        .iter()
+                        .find(|t| t.kind == "scene")
+                        .map(|t| {
+                            crate::scene::canonical_scene_key(std::path::Path::new(
+                                &t.assignment.path,
+                            ))
+                        })
+                };
+                if let Some(key) = &target_key {
+                    self.scene_props.insert(key.clone(), props.clone());
+                }
                 if let Some(scene) = &mut self.scene {
-                    scene.apply_user_properties(props);
+                    scene.apply_user_properties(target_key.as_deref(), props);
                 }
                 Ok(self.snapshot(false))
             }
@@ -4518,9 +4561,25 @@ impl Controller {
                     .iter()
                     .map(|(k, v)| (k.clone(), json_to_serde(v)))
                     .collect();
-                self.scene_options = options.clone();
+                let target_key = if !command.path.is_empty() {
+                    Some(crate::scene::canonical_scene_key(std::path::Path::new(
+                        &command.path,
+                    )))
+                } else {
+                    self.targets
+                        .iter()
+                        .find(|t| t.kind == "scene")
+                        .map(|t| {
+                            crate::scene::canonical_scene_key(std::path::Path::new(
+                                &t.assignment.path,
+                            ))
+                        })
+                };
+                if let Some(key) = &target_key {
+                    self.scene_options.insert(key.clone(), options.clone());
+                }
                 if let Some(scene) = &mut self.scene {
-                    scene.apply_scene_options(options);
+                    scene.apply_scene_options(target_key.as_deref(), options);
                 }
                 Ok(self.snapshot(false))
             }
@@ -5734,21 +5793,25 @@ impl Controller {
                 event,
                 rustywall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
                     | rustywall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
-                    | rustywall_win::event_hooks::EVENT_OBJECT_DESTROY
-                    | rustywall_win::event_hooks::EVENT_OBJECT_HIDE
-                    | rustywall_win::event_hooks::EVENT_OBJECT_CLOAKED
             )
+            || (self.taskbar_hud_settings.enabled
+                && object == 0
+                && matches!(
+                    event,
+                    rustywall_win::event_hooks::EVENT_OBJECT_DESTROY
+                        | rustywall_win::event_hooks::EVENT_OBJECT_HIDE
+                        | rustywall_win::event_hooks::EVENT_OBJECT_CLOAKED
+                ))
         {
             self.taskbar_hud_dirty = true;
         }
         if self.widgets_settings.any_active()
             && !own_ui_hwnd
-            && matches!(
+            && (matches!(
                 event,
                 rustywall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
                     | rustywall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
-                    | rustywall_win::event_hooks::EVENT_OBJECT_DESTROY
-            )
+            ) || (object == 0 && event == rustywall_win::event_hooks::EVENT_OBJECT_DESTROY))
         {
             self.widgets_dirty = true;
         }

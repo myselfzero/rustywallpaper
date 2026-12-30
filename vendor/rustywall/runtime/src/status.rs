@@ -84,8 +84,9 @@ use windows::Win32::System::SystemServices::{
     GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, SetPriorityClass,
-    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, SetPriorityClass, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -219,7 +220,17 @@ impl Controller {
                         && target.mapping.bounds.right > target.mapping.bounds.left
                         && !target.host.window().0.is_null()
                         && unsafe { IsWindowVisible(target.host.window()) }.as_bool()
-                        && target.media.presentation_recent(now_us()),
+                        && (target.media.presentation_recent(now_us())
+                            || (target.kind == "scene"
+                                && self.scene.is_some()
+                                && !target.hidden
+                                && target.local_mask == 0
+                                && !target.released)
+                            || (target.kind == "web"
+                                && self.web.is_some()
+                                && !self.web_covered
+                                && target.local_mask == 0
+                                && !target.released)),
                 )
                 .set(
                     "last_useful_present_us",
@@ -999,27 +1010,58 @@ impl Controller {
             let base = WAIT_OBJECT_0.0 as usize;
             input_pending = wait_reported_input(index, base, wait_count);
             if index == base {
-                if let Some(raw) = pipe.service() {
-                    let t_ipc = std::time::Instant::now();
-                    let response = match Command::parse(&raw) {
-                        Ok(command) => {
-                            let verb = command.verb.clone();
-                            let mut response = self.execute(command, None);
-                            if response.bool_field("ok").is_none() {
-                                response.set("ok", true);
+                // Drain immediately ready pipe steps (Connect -> Read, Write -> Drain) in one
+                // pass so IPC never waits a full frame/VSync tick between state transitions.
+                for _ in 0..4 {
+                    if let Some(raw) = pipe.service() {
+                        let t_ipc = std::time::Instant::now();
+                        let response = match Command::parse(&raw) {
+                            Ok(command) => {
+                                let verb = command.verb.clone();
+                                let heavy = !matches!(verb.as_str(), "status" | "diagnostics");
+                                let boosted_priority = heavy && self.boot_boost_until.is_none();
+                                if heavy {
+                                    // Heavy loads (e.g. .pkg scene unpack + DX12 shader compile)
+                                    // must not run throttled on EcoQoS / BelowNormal or they can
+                                    // stall past the IPC deadline.
+                                    self.qos.set(QosMode::Deadline);
+                                    if boosted_priority {
+                                        unsafe {
+                                            let _ = SetPriorityClass(
+                                                GetCurrentProcess(),
+                                                NORMAL_PRIORITY_CLASS,
+                                            );
+                                        }
+                                    }
+                                }
+                                let mut response = self.execute(command, None);
+                                if boosted_priority && self.boot_boost_until.is_none() {
+                                    unsafe {
+                                        let _ = SetPriorityClass(
+                                            GetCurrentProcess(),
+                                            BELOW_NORMAL_PRIORITY_CLASS,
+                                        );
+                                    }
+                                }
+                                if response.bool_field("ok").is_none() {
+                                    response.set("ok", true);
+                                }
+                                if std::env::var_os("RW_DEBUG").is_some() {
+                                    eprintln!("ipc: {verb} handled in {}ms", t_ipc.elapsed().as_millis());
+                                }
+                                response
                             }
-                            if std::env::var_os("RW_DEBUG").is_some() {
-                                eprintln!("ipc: {verb} handled in {}ms", t_ipc.elapsed().as_millis());
+                            Err(error) => {
+                                let mut response = Json::object();
+                                response.set("ok", false).set("error", error.to_string());
+                                response
                             }
-                            response
-                        }
-                        Err(error) => {
-                            let mut response = Json::object();
-                            response.set("ok", false).set("error", error.to_string());
-                            response
-                        }
-                    };
-                    pipe.respond(&rustywall_core::ipc::bounded_reply(response));
+                        };
+                        pipe.respond(&rustywall_core::ipc::bounded_reply(response));
+                    }
+                    if unsafe { WaitForSingleObject(pipe.event(), 0) } != WAIT_OBJECT_0 {
+                        break;
+                    }
                 }
             } else if Some(index) == shell_index.map(|value| base + value) {
                 self.shell_process = None;

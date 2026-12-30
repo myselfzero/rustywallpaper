@@ -108,22 +108,28 @@ impl Painter {
     }
 }
 
-fn scenes(painters: &[Painter]) -> impl Iterator<Item = &SceneRenderer> {
+fn scenes(painters: &[Option<Painter>]) -> impl Iterator<Item = &SceneRenderer> {
     painters.iter().filter_map(|painter| match painter {
-        Painter::Scene(scene) => Some(&**scene),
-        Painter::Shader(_) => None,
+        Some(Painter::Scene(scene)) => Some(&**scene),
+        _ => None,
     })
 }
 
-fn sound_specs(painters: &mut [Painter]) -> Vec<Vec<frame_audio::SoundLayerSpec>> {
-    painters
-        .iter_mut()
-        .filter_map(|painter| match painter {
-            Painter::Scene(scene) => Some(scene.take_sound_specs()),
-            Painter::Shader(_) => None,
-        })
-        .filter(|specs| !specs.is_empty())
-        .collect()
+fn sound_specs(painters: &mut [Option<Painter>]) -> Vec<frame_audio::SoundLayerSpec> {
+    let mut all = Vec::new();
+    for painter in painters.iter_mut() {
+        if let Some(Painter::Scene(scene)) = painter {
+            all.extend(scene.take_sound_specs());
+        }
+    }
+    all
+}
+
+pub(crate) fn canonical_scene_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(crate) fn shader_error(error: RenderError) -> Error {
@@ -190,16 +196,18 @@ fn shader_date() -> [f32; 4] {
 /// Field order matters: surfaces and renderers drop before the GPU context.
 pub(crate) struct SceneSession {
     surfaces: Vec<SurfaceSlot>,
-    renderers: Vec<Painter>,
+    renderers: Vec<Option<Painter>>,
     sound: Option<SceneSoundPlayer>,
     audio: Option<WasapiLoopbackCapture>,
     media: Option<SmtcMediaMonitor>,
     gpu: GpuContext,
     format: wgpu::TextureFormat,
     paths: Vec<PathBuf>,
-    viewport: (u32, u32),
-    overrides: BTreeMap<String, serde_json::Value>,
-    scene_options: BTreeMap<String, serde_json::Value>,
+    path_keys: Vec<String>,
+    viewports: Vec<(u32, u32)>,
+    overrides_by_path: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    options_by_path: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    quality: SceneQualityConfig,
     media_rev: u64,
     period: Duration,
     /// Seconds shown so far. An `f32` would stand still after a week.
@@ -319,6 +327,7 @@ fn build_renderer(
     viewport: (u32, u32),
     overrides: &BTreeMap<String, serde_json::Value>,
     scene_options: &BTreeMap<String, serde_json::Value>,
+    quality: SceneQualityConfig,
 ) -> Result<Painter> {
     if is_shader_path(&path.to_string_lossy()) {
         // The file may have changed since it was chosen.
@@ -336,25 +345,39 @@ fn build_renderer(
         &assets,
         format,
         Some(viewport),
-        SceneQualityConfig::default(),
+        quality,
     )
     .map(|scene| Painter::Scene(Box::new(scene)))
     .map_err(|e| Error::new(format!("scene wallpaper: {e}")))
 }
 
 impl SceneSession {
-    pub(crate) fn start(config: &Config, targets: &[Target]) -> Result<Self> {
-        let fps = if config.settings.fps_cap > 0 {
-            config.settings.fps_cap
-        } else {
-            30
-        };
+    pub(crate) fn start(
+        config: &Config,
+        targets: &[Target],
+        overrides_by_path: &BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        options_by_path: &BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+        render_scale_pct: u32,
+        effective_fps_cap: u32,
+    ) -> Result<Self> {
         let scene_targets: Vec<&Target> = targets
             .iter()
             .filter(|t| t.dynamic && t.kind == "scene")
             .collect();
         let Some(first) = scene_targets.first().copied() else {
             return Err(Error::new("scene wallpaper: no output host"));
+        };
+        let target_fps = scene_targets
+            .iter()
+            .map(|t| t.assignment.settings.fps_cap)
+            .filter(|&cap| cap > 0)
+            .max()
+            .unwrap_or(config.settings.fps_cap);
+        let fps = match (target_fps, effective_fps_cap) {
+            (a, b) if a > 0 && b > 0 => a.min(b),
+            (a, _) if a > 0 => a,
+            (_, b) if b > 0 => b,
+            _ => 30,
         };
         let window_of = |target: &Target| -> Result<HostWindow> {
             NonZeroIsize::new(target.host.window().0 as isize)
@@ -394,33 +417,46 @@ impl SceneSession {
             .map_err(|e| Error::new(format!("scene wallpaper: {e}")))?;
         let format = first_monitor.format();
         let mut pending = Vec::new();
-        let mut max_w = first_w;
-        let mut max_h = first_h;
         for (surface, (w, h)) in surface_handles {
-            max_w = max_w.max(w);
-            max_h = max_h.max(h);
             pending.push((surface, w, h));
         }
         let mut paths: Vec<PathBuf> = Vec::new();
+        let mut path_keys: Vec<String> = Vec::new();
+        let mut viewports: Vec<(u32, u32)> = Vec::new();
         for target in &scene_targets {
             let path = PathBuf::from(&target.assignment.path);
-            if !paths.contains(&path) {
+            let (tw, th) = size_of(target);
+            if let Some(pos) = paths.iter().position(|q| q == &path) {
+                viewports[pos].0 = viewports[pos].0.max(tw);
+                viewports[pos].1 = viewports[pos].1.max(th);
+            } else {
+                path_keys.push(canonical_scene_key(&path));
                 paths.push(path);
+                viewports.push((tw, th));
             }
         }
         let index_of = |path: &str| -> usize {
             let path = PathBuf::from(path);
             paths.iter().position(|q| q == &path).unwrap_or(0)
         };
-        let mut renderers = Vec::new();
-        for path in &paths {
+        let mut quality = SceneQualityConfig::default();
+        if render_scale_pct > 0 && render_scale_pct <= 100 {
+            quality.render_scale_percent = render_scale_pct.clamp(50, 100) as u8;
+        }
+        let empty = BTreeMap::new();
+        let mut renderers = Vec::with_capacity(paths.len());
+        for (idx, path) in paths.iter().enumerate() {
+            let key = &path_keys[idx];
+            let overrides = overrides_by_path.get(key).unwrap_or(&empty);
+            let scene_opts = options_by_path.get(key).unwrap_or(&empty);
             let renderer = build_renderer(
                 &gpu,
                 path,
                 format,
-                (max_w, max_h),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
+                viewports[idx],
+                overrides,
+                scene_opts,
+                quality,
             )?;
             if let Painter::Shader(shader) = &renderer {
                 for target in scene_targets.iter().filter(|t| path == Path::new(&t.assignment.path)) {
@@ -428,7 +464,7 @@ impl SceneSession {
                     shader.prepare(&gpu, width, height).map_err(shader_error)?;
                 }
             }
-            renderers.push(renderer);
+            renderers.push(Some(renderer));
         }
         let mut surfaces = vec![SurfaceSlot {
             surface: first_monitor,
@@ -448,12 +484,14 @@ impl SceneSession {
         }
         let volume = (config.settings.audio.volume as f32 / 100.0).clamp(0.0, 1.0);
         let muted = config.settings.audio.muted;
-        let uses_audio = renderers.iter().any(Painter::uses_audio);
+        let uses_audio = renderers
+            .iter()
+            .flatten()
+            .any(Painter::uses_audio);
         let uses_media = scenes(&renderers).any(SceneRenderer::uses_media);
-        let mut sound = None;
-        for specs in sound_specs(&mut renderers) {
-            sound = Some(SceneSoundPlayer::start(specs, volume, muted));
-        }
+        let all_specs = sound_specs(&mut renderers);
+        let sound = (!all_specs.is_empty())
+            .then(|| SceneSoundPlayer::start(all_specs, volume, muted));
         let audio = uses_audio.then(WasapiLoopbackCapture::start);
         let media = uses_media.then(SmtcMediaMonitor::start);
         let mut session = Self {
@@ -465,9 +503,11 @@ impl SceneSession {
             gpu,
             format,
             paths,
-            viewport: (max_w, max_h),
-            overrides: BTreeMap::new(),
-            scene_options: BTreeMap::new(),
+            path_keys,
+            viewports,
+            overrides_by_path: overrides_by_path.clone(),
+            options_by_path: options_by_path.clone(),
+            quality,
             media_rev: 0,
             period: Duration::from_micros(1_000_000 / u64::from(fps.max(1))),
             elapsed: 0.0,
@@ -496,10 +536,16 @@ impl SceneSession {
         Ok(session)
     }
 
+    /// Updates the target frame rate cap live without rebuilding renderers.
+    pub(crate) fn set_fps_cap(&mut self, fps_cap: u32) {
+        let fps = if fps_cap > 0 { fps_cap } else { 30 };
+        self.period = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+    }
+
     /// All renderers of this session show the same frame forever unless their
     /// window or settings change (`SceneRenderer::is_strictly_static`).
     fn strictly_static(&self) -> bool {
-        self.renderers.iter().all(Painter::is_static)
+        self.renderers.iter().flatten().all(Painter::is_static)
     }
 
     /// After a paint of a strictly static scene: let the GPU finish, hand the
@@ -524,6 +570,9 @@ impl SceneSession {
                 .and_then(|(at, x, y)| (at == index).then_some((x, y)))
         };
         for (renderer_index, renderer) in self.renderers.iter().enumerate() {
+            let Some(renderer) = renderer.as_ref() else {
+                continue;
+            };
             let mut order = visible_outputs(
                 self.surfaces.len(),
                 self.cursor.map(|(index, ..)| index),
@@ -549,50 +598,87 @@ impl SceneSession {
         }
     }
 
-    /// Rebuilds the renderers with new `project.json` user property overrides
+    /// Rebuilds matching scene renderer(s) with new `project.json` user property overrides
     /// (frame-render reads user properties at load time).
-    pub(crate) fn apply_user_properties(&mut self, props: BTreeMap<String, serde_json::Value>) {
-        self.overrides = props;
-        self.rebuild_renderers();
+    pub(crate) fn apply_user_properties(
+        &mut self,
+        target_key: Option<&str>,
+        props: BTreeMap<String, serde_json::Value>,
+    ) {
+        let only_idx = target_key.and_then(|k| self.path_keys.iter().position(|p| p == k));
+        if let Some(idx) = only_idx {
+            let key = self.path_keys[idx].clone();
+            if self.overrides_by_path.get(&key) == Some(&props) {
+                return;
+            }
+            self.overrides_by_path.insert(key, props);
+            self.rebuild_renderers(Some(idx));
+        } else {
+            for key in &self.path_keys {
+                self.overrides_by_path.insert(key.clone(), props.clone());
+            }
+            self.rebuild_renderers(None);
+        }
     }
 
-    /// Rebuilds the renderers with new Scene options (bloom, fog, camera).
-    pub(crate) fn apply_scene_options(&mut self, options: BTreeMap<String, serde_json::Value>) {
-        self.scene_options = options;
-        self.rebuild_renderers();
+    /// Rebuilds matching scene renderer(s) with new Scene options (bloom, fog, camera).
+    pub(crate) fn apply_scene_options(
+        &mut self,
+        target_key: Option<&str>,
+        options: BTreeMap<String, serde_json::Value>,
+    ) {
+        let only_idx = target_key.and_then(|k| self.path_keys.iter().position(|p| p == k));
+        if let Some(idx) = only_idx {
+            let key = self.path_keys[idx].clone();
+            if self.options_by_path.get(&key) == Some(&options) {
+                return;
+            }
+            self.options_by_path.insert(key, options);
+            self.rebuild_renderers(Some(idx));
+        } else {
+            for key in &self.path_keys {
+                self.options_by_path.insert(key.clone(), options.clone());
+            }
+            self.rebuild_renderers(None);
+        }
     }
 
-    fn rebuild_renderers(&mut self) {
-        let overrides = self.overrides.clone();
-        let scene_options = self.scene_options.clone();
+    fn rebuild_renderers(&mut self, only_index: Option<usize>) {
+        let empty = BTreeMap::new();
         for index in 0..self.paths.len() {
-            if matches!(self.renderers[index], Painter::Shader(_)) {
+            if only_index.is_some_and(|want| want != index) {
                 continue;
             }
+            if matches!(self.renderers[index], Some(Painter::Shader(_))) {
+                continue;
+            }
+            // Drop the old renderer before constructing the replacement so the old
+            // scene's GPU textures and script heap are freed before new allocations land.
+            self.renderers[index] = None;
+            self.gpu.wait_idle();
             let path = self.paths[index].clone();
+            let key = &self.path_keys[index];
+            let overrides = self.overrides_by_path.get(key).unwrap_or(&empty);
+            let scene_options = self.options_by_path.get(key).unwrap_or(&empty);
             if let Ok(renderer) = build_renderer(
                 &self.gpu,
                 &path,
                 self.format,
-                self.viewport,
-                &overrides,
-                &scene_options,
+                self.viewports[index],
+                overrides,
+                scene_options,
+                self.quality,
             ) {
-                self.renderers[index] = renderer;
+                self.renderers[index] = Some(renderer);
             }
         }
-        // A rebuilt renderer may carry new sound layers; the old player holds
-        // decoded tracks from the old ones, so it is replaced whole.
-        let mut sound = None;
-        for specs in sound_specs(&mut self.renderers) {
-            sound = Some(SceneSoundPlayer::start(
-                specs,
-                self.volume,
-                self.muted || self.paused,
-            ));
-        }
-        self.sound = sound;
-        if self.audio.is_none() && self.renderers.iter().any(Painter::uses_audio) {
+        // A rebuilt renderer may carry new sound layers; combine specs across all active
+        // renderers so multi-monitor scenes do not overwrite one another's audio.
+        let all_specs = sound_specs(&mut self.renderers);
+        self.sound = (!all_specs.is_empty()).then(|| {
+            SceneSoundPlayer::start(all_specs, self.volume, self.muted || self.paused)
+        });
+        if self.audio.is_none() && self.renderers.iter().flatten().any(Painter::uses_audio) {
             self.audio = Some(WasapiLoopbackCapture::start());
         }
         if self.media.is_none() && scenes(&self.renderers).any(SceneRenderer::uses_media) {
@@ -684,7 +770,11 @@ impl SceneSession {
     /// Samples the cursor and feeds cursor scripts / pointer buttons. Runs at
     /// frame cadence; only does work when a renderer asks for cursor input.
     fn update_cursor(&mut self) {
-        let track = self.renderers.iter().any(Painter::needs_cursor_tracking);
+        let track = self
+            .renderers
+            .iter()
+            .flatten()
+            .any(Painter::needs_cursor_tracking);
         let buttons = scenes(&self.renderers).any(SceneRenderer::needs_pointer_buttons);
         if !track && !buttons {
             return;
@@ -724,7 +814,7 @@ impl SceneSession {
             }
             return;
         };
-        let Painter::Scene(renderer) = &self.renderers[self.surfaces[index].renderer] else {
+        let Some(Painter::Scene(renderer)) = self.renderers[self.surfaces[index].renderer].as_ref() else {
             return;
         };
         if buttons {
@@ -765,7 +855,7 @@ impl SceneSession {
         self.elapsed += dt;
         if let Some(audio) = &self.audio {
             let snapshot = audio.snapshot();
-            for renderer in &self.renderers {
+            for renderer in self.renderers.iter().flatten() {
                 match renderer {
                     Painter::Scene(scene) => scene.set_audio_spectrum(snapshot),
                     Painter::Shader(shader) if shader.uses_sound() => {
@@ -774,6 +864,9 @@ impl SceneSession {
                     Painter::Shader(_) => {}
                 }
             }
+        }
+        if let Some(sound) = &mut self.sound {
+            sound.tick();
         }
         if let Some(media) = &self.media {
             if let Some(snapshot) = media.snapshot_if_changed(&mut self.media_rev) {
