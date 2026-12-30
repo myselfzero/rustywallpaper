@@ -2112,6 +2112,43 @@ struct TransformEvalScratch {
 }
 
 /// Multi-layer, multi-pass, 3D mesh, particle, puppet, text, light, sound, and SceneScript Wallpaper Engine scene renderer.
+struct PreloadedSpriteSheet {
+    frames: Vec<frame_pkg::TexSpriteFrame>,
+    page_sizes: Vec<(u32, u32)>,
+    pages: Vec<Arc<GpuTexture>>,
+}
+
+/// Off-thread prepared scene assets (parsed `scene.json` + GPU-resident static textures and
+/// spritesheets) ready for fast main-thread [`SceneRenderer::finish_prepared`] assembly.
+///
+/// All fields are `Send` so background loader threads can unpack `.pkg` archives, decode and
+/// resize large PNG/LZ4 textures, and stream GPU uploads without blocking the desktop/IPC loop.
+pub struct PreparedScene {
+    assets: SceneAssetSource,
+    doc: SceneDocument,
+    user_props: BTreeMap<String, Value>,
+    composite_sources: HashMap<usize, CompositeSource>,
+    tex_cache: HashMap<String, Arc<GpuTexture>>,
+    spritesheet_cache: HashMap<String, PreloadedSpriteSheet>,
+    stats: LoadStats,
+    max_viewport: Option<(u32, u32)>,
+    quality: SceneQualityConfig,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<PreparedScene>();
+};
+
+struct PreparedSceneParts {
+    doc: SceneDocument,
+    user_props: BTreeMap<String, Value>,
+    composite_sources: HashMap<usize, CompositeSource>,
+    tex_cache: HashMap<String, Arc<GpuTexture>>,
+    spritesheet_cache: HashMap<String, PreloadedSpriteSheet>,
+    stats: LoadStats,
+}
+
 pub struct SceneRenderer {
     ortho_width: f32,
     ortho_height: f32,
@@ -2248,6 +2285,71 @@ impl SceneRenderer {
         )
     }
 
+    /// Stage 1 of two-stage async loading (safe to run on a background worker thread):
+    /// parses `scene.json`, pre-decodes/downscales textures and multi-page spritesheets,
+    /// uploads them to VRAM via `gpu`, and flushes staging uploads.
+    ///
+    /// Aborts early with a cancellation error if `cancel` becomes `true`.
+    pub fn prepare_for_viewport_with_quality(
+        gpu: &GpuContext,
+        assets: SceneAssetSource,
+        max_viewport: Option<(u32, u32)>,
+        quality: SceneQualityConfig,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PreparedScene> {
+        let parts = Self::prepare_parts(gpu, &assets, max_viewport, quality, cancel)?;
+        gpu.flush_uploads();
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RenderError::SceneAsset("scene load cancelled".to_string()));
+        }
+        Ok(PreparedScene {
+            assets,
+            doc: parts.doc,
+            user_props: parts.user_props,
+            composite_sources: parts.composite_sources,
+            tex_cache: parts.tex_cache,
+            spritesheet_cache: parts.spritesheet_cache,
+            stats: parts.stats,
+            max_viewport,
+            quality,
+        })
+    }
+
+    /// Stage 2 of two-stage async loading (runs quickly on the render thread):
+    /// compiles GPU pipelines, bind groups, and QuickJS scripts from a [`PreparedScene`].
+    pub fn finish_prepared(
+        gpu: &GpuContext,
+        prepared: PreparedScene,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<Self> {
+        let PreparedScene {
+            assets,
+            doc,
+            user_props,
+            composite_sources,
+            tex_cache,
+            spritesheet_cache,
+            stats,
+            max_viewport,
+            quality,
+        } = prepared;
+        Self::finish_from_parts(
+            gpu,
+            &assets,
+            PreparedSceneParts {
+                doc,
+                user_props,
+                composite_sources,
+                tex_cache,
+                spritesheet_cache,
+                stats,
+            },
+            target_format,
+            max_viewport,
+            quality,
+        )
+    }
+
     /// Loads a scene sized to `max_viewport` while honoring [`SceneQualityConfig`] knobs
     /// (render resolution scale, particle density, bloom, 3D shadow resolution, reflections, SSAO).
     pub fn load_for_viewport_with_quality(
@@ -2257,6 +2359,21 @@ impl SceneRenderer {
         max_viewport: Option<(u32, u32)>,
         quality: SceneQualityConfig,
     ) -> Result<Self> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let parts = Self::prepare_parts(gpu, assets, max_viewport, quality, &cancel)?;
+        Self::finish_from_parts(gpu, assets, parts, target_format, max_viewport, quality)
+    }
+
+    fn prepare_parts(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        max_viewport: Option<(u32, u32)>,
+        quality: SceneQualityConfig,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PreparedSceneParts> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RenderError::SceneAsset("scene load cancelled".to_string()));
+        }
         let scale_f = f32::from(quality.render_scale_percent.clamp(50, 100)) / 100.0;
         let scaled_viewport = max_viewport.map(|(w, h)| {
             (
@@ -2264,10 +2381,6 @@ impl SceneRenderer {
                 ((h as f32 * scale_f).round() as u32).max(144),
             )
         });
-        let rt_max_dim = scaled_viewport.map_or(
-            ((MAX_RT_DIM as f32 * scale_f).round() as u32).clamp(256, MAX_RT_DIM),
-            |(w, h)| w.max(h).clamp(256, MAX_RT_DIM),
-        );
         // Keep static uncompressed textures at full native resolution (up to `MAX_RT_DIM = 4096`)
         // at 100% render scale so zoomed-in character layers (e.g. 2474x2560 at scale 1.95 on a
         // 1080p screen) are never crushed before scaling up, while keeping embedded `.tex` video
@@ -2279,8 +2392,6 @@ impl SceneRenderer {
         } else {
             max_video_tex_dim
         };
-        let particle_density_scale =
-            f32::from(quality.particle_density_percent.clamp(25, 100)) / 100.0;
         let scene_text = assets
             .read_scene_json()
             .ok_or_else(|| RenderError::SceneAsset("scene.json not found".to_string()))?;
@@ -2292,7 +2403,80 @@ impl SceneRenderer {
         doc.general.apply_option_overrides(assets.scene_options());
         let user_props = assets.load_user_property_defaults();
         let composite_sources = insert_composite_sources(&mut doc, &user_props);
-        let doc = doc;
+        let has_dynamic_layer_scripts = scene_has_dynamic_layer_scripts(&doc);
+        let obj_by_id: HashMap<u64, &SceneObject> = doc
+            .objects
+            .iter()
+            .filter_map(|o| o.id.map(|id| (id, o)))
+            .collect();
+        let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
+        let mut spritesheet_cache: HashMap<String, PreloadedSpriteSheet> = HashMap::new();
+        let mut stats = LoadStats {
+            max_video_tex_dim,
+            ..LoadStats::default()
+        };
+        preload_scene_textures_parallel(
+            gpu,
+            assets,
+            &doc,
+            &obj_by_id,
+            &user_props,
+            has_dynamic_layer_scripts,
+            max_uncompressed_tex_dim,
+            cancel,
+            &mut tex_cache,
+            &mut spritesheet_cache,
+            &mut stats,
+        );
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RenderError::SceneAsset("scene load cancelled".to_string()));
+        }
+        Ok(PreparedSceneParts {
+            doc,
+            user_props,
+            composite_sources,
+            tex_cache,
+            spritesheet_cache,
+            stats,
+        })
+    }
+
+    fn finish_from_parts(
+        gpu: &GpuContext,
+        assets: &SceneAssetSource,
+        parts: PreparedSceneParts,
+        target_format: wgpu::TextureFormat,
+        max_viewport: Option<(u32, u32)>,
+        quality: SceneQualityConfig,
+    ) -> Result<Self> {
+        let PreparedSceneParts {
+            doc,
+            user_props,
+            composite_sources,
+            mut tex_cache,
+            spritesheet_cache,
+            mut stats,
+        } = parts;
+        let scale_f = f32::from(quality.render_scale_percent.clamp(50, 100)) / 100.0;
+        let scaled_viewport = max_viewport.map(|(w, h)| {
+            (
+                ((w as f32 * scale_f).round() as u32).max(256),
+                ((h as f32 * scale_f).round() as u32).max(144),
+            )
+        });
+        let rt_max_dim = scaled_viewport.map_or(
+            ((MAX_RT_DIM as f32 * scale_f).round() as u32).clamp(256, MAX_RT_DIM),
+            |(w, h)| w.max(h).clamp(256, MAX_RT_DIM),
+        );
+        let max_video_tex_dim =
+            scaled_viewport.map(|(w, h)| w.max(h).max((1920.0 * scale_f).round() as u32));
+        let max_uncompressed_tex_dim = if quality.render_scale_percent >= 100 {
+            scaled_viewport.map(|(w, h)| w.max(h).max(MAX_RT_DIM))
+        } else {
+            max_video_tex_dim
+        };
+        let particle_density_scale =
+            f32::from(quality.particle_density_percent.clamp(25, 100)) / 100.0;
 
         let ortho_w = doc
             .general
@@ -2879,22 +3063,6 @@ impl SceneRenderer {
             [0, 0, 0, 0],
             "we-fallback-transparent",
         ));
-        let mut tex_cache: HashMap<String, Arc<GpuTexture>> = HashMap::new();
-        let mut stats = LoadStats {
-            max_video_tex_dim,
-            ..LoadStats::default()
-        };
-        preload_scene_textures_parallel(
-            gpu,
-            assets,
-            &doc,
-            &obj_by_id,
-            &user_props,
-            has_dynamic_layer_scripts,
-            max_uncompressed_tex_dim,
-            &mut tex_cache,
-            &mut stats,
-        );
         let mut skipped_layers = Vec::new();
         let mut nodes: Vec<SceneNode> = Vec::new();
         let mut node_doc_indices: Vec<usize> = Vec::new();
@@ -3882,6 +4050,41 @@ impl SceneRenderer {
             let mut spritesheet_pages: Vec<Arc<GpuTexture>> = Vec::new();
             for (slot_idx, tex_slot) in mat_pass.textures.iter().enumerate() {
                 if let Some(tex_ref) = tex_slot {
+                    if slot_idx == 0 && !is_compose {
+                        let preloaded_sheet = assets
+                            .resolve_texture_path(tex_ref)
+                            .map(|r| crate::texture::normalize_texture_cache_key(&r))
+                            .and_then(|k| spritesheet_cache.get(&k));
+                        if let Some(cached_sheet) = preloaded_sheet {
+                            let pages = cached_sheet.pages.clone();
+                            if let Some(first_page) = pages.first() {
+                                base_textures.push(Arc::clone(first_page));
+                                let total_duration: f32 = cached_sheet
+                                    .frames
+                                    .iter()
+                                    .map(|f| {
+                                        if f.frame_time > 1e-4 {
+                                            f.frame_time
+                                        } else {
+                                            1.0 / 30.0
+                                        }
+                                    })
+                                    .sum();
+                                mat_pass
+                                    .combos
+                                    .insert("SPRITESHEET".to_string(), Value::from(1));
+                                spritesheet_pages = pages.clone();
+                                spritesheet_anim = Some(SpriteSheetAnim {
+                                    frames: cached_sheet.frames.clone(),
+                                    total_duration: total_duration.max(1.0 / 30.0),
+                                    page_sizes: cached_sheet.page_sizes.clone(),
+                                    frame_override: Cell::new(None),
+                                    _page_textures: pages,
+                                });
+                                continue;
+                            }
+                        }
+                    }
                     if slot_idx == 0
                         && !is_compose
                         && let Some((resolved, bytes)) = assets.read_texture_bytes(tex_ref)
@@ -11718,7 +11921,9 @@ fn preload_scene_textures_parallel(
     user_props: &BTreeMap<String, Value>,
     has_dynamic_layer_scripts: bool,
     max_uncompressed_dim: Option<u32>,
+    cancel: &std::sync::atomic::AtomicBool,
     tex_cache: &mut HashMap<String, Arc<GpuTexture>>,
+    spritesheet_cache: &mut HashMap<String, PreloadedSpriteSheet>,
     stats: &mut LoadStats,
 ) {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -11775,7 +11980,7 @@ fn preload_scene_textures_parallel(
         }
     }
 
-    if refs.len() < 2 {
+    if refs.is_empty() {
         return;
     }
 
@@ -11798,7 +12003,7 @@ fn preload_scene_textures_parallel(
             jobs.push((vec![tex_ref], canonical, resolved));
         }
     }
-    if jobs.len() < 2 {
+    if jobs.is_empty() {
         return;
     }
 
@@ -11811,11 +12016,15 @@ fn preload_scene_textures_parallel(
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<PreloadedTex>> =
         std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    let sheet_candidates: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 loop {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= jobs.len() {
                         break;
@@ -11824,17 +12033,30 @@ fn preload_scene_textures_parallel(
                     // Inspect the ~50-byte .tex header directly against the borrowed .pkg slice
                     // before any LZ4 decompression so spritesheets, GIFs and embedded MP4s are
                     // skipped without double-decoding or cloning raw bytes.
+                    let mut maybe_sheet = false;
                     let tf = assets.with_bytes(resolved, |bytes| {
-                        if !TexFile::is_preloadable_single_image(bytes) {
-                            return None;
+                        if TexFile::is_preloadable_single_image(bytes) {
+                            return TexFile::from_bytes(bytes).ok();
                         }
-                        TexFile::from_bytes(bytes).ok()
+                        if TexFile::is_preloadable_spritesheet(bytes) {
+                            maybe_sheet = true;
+                        }
+                        None
                     });
+                    if maybe_sheet {
+                        if let Ok(mut guard) = sheet_candidates.lock() {
+                            guard.push((canonical.clone(), resolved.clone()));
+                        }
+                        continue;
+                    }
                     let Some(Some(tf)) = tf else {
                         continue;
                     };
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     // Leave embedded MP4 video streams (COM STA Media Foundation) and
-                    // spritesheets for the main layer loader.
+                    // spritesheets for their dedicated loader.
                     if tf.video_mp4_bytes().is_some()
                         || tf.images.len() > 1
                         || tf.spritesheet.is_some()
@@ -11862,6 +12084,87 @@ fn preload_scene_textures_parallel(
             tex_cache.insert(canonical, Arc::clone(&arc));
             for tex_ref in aliases {
                 tex_cache.insert(tex_ref, Arc::clone(&arc));
+            }
+        }
+    }
+
+    // Sequentially preload multi-page TEXS spritesheets off the main thread (one at a time to
+    // bound peak CPU RAM when pages are large 4K-8K raw atlases), releasing each page's CPU
+    // mipmaps immediately after GPU upload.
+    if let Ok(sheets) = sheet_candidates.into_inner() {
+        for (canonical, resolved) in sheets {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            if spritesheet_cache.contains_key(&canonical) {
+                continue;
+            }
+            let parsed = assets.with_bytes(&resolved, |bytes| TexFile::from_bytes(bytes).ok());
+            let Some(Some(mut parsed_tex)) = parsed else {
+                continue;
+            };
+            let Some(max_page) = parsed_tex
+                .spritesheet
+                .as_ref()
+                .filter(|s| !s.frames.is_empty())
+                .map(|s| {
+                    s.frames
+                        .iter()
+                        .map(|f| f.image_id as usize)
+                        .max()
+                        .unwrap_or(0)
+                        .min(parsed_tex.images.len().saturating_sub(1))
+                })
+            else {
+                continue;
+            };
+            let mut pages = Vec::with_capacity(max_page + 1);
+            let mut page_sizes = Vec::with_capacity(max_page + 1);
+            let mut is_bc = false;
+            for p in 0..=max_page {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let orig_page_size = parsed_tex
+                    .images
+                    .get(p)
+                    .and_then(|im| im.mipmaps.first())
+                    .filter(|m| m.width > 0 && m.height > 0 && parsed_tex.free_image_format < 0)
+                    .map(|m| (m.width, m.height));
+                if let Ok(ptex) = GpuTexture::from_tex_image_capped(
+                    gpu,
+                    &parsed_tex,
+                    p,
+                    &format!("{resolved}#page{p}"),
+                    max_uncompressed_dim,
+                ) {
+                    if p == 0 {
+                        is_bc = ptex.is_bc_compressed;
+                    }
+                    page_sizes.push(orig_page_size.unwrap_or(ptex.natural_size));
+                    pages.push(Arc::new(ptex));
+                }
+                if let Some(im) = parsed_tex.images.get_mut(p) {
+                    im.mipmaps.clear();
+                    im.mipmaps.shrink_to_fit();
+                }
+            }
+            if !cancel.load(std::sync::atomic::Ordering::Acquire) && !pages.is_empty() {
+                if is_bc {
+                    stats.bc_textures += 1;
+                } else {
+                    stats.uncompressed_textures += 1;
+                }
+                if let Some(sheet) = parsed_tex.spritesheet.take() {
+                    spritesheet_cache.insert(
+                        canonical,
+                        PreloadedSpriteSheet {
+                            frames: sheet.frames,
+                            page_sizes,
+                            pages,
+                        },
+                    );
+                }
             }
         }
     }

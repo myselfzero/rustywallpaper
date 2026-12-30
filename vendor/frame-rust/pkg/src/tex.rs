@@ -325,6 +325,77 @@ impl TexFile {
         true
     }
 
+    /// Inspects only the `.tex` header and container preamble (no LZ4 decompression) to report
+    /// whether this texture is a non-video multi-image/GIF candidate (`TEXS` spritesheet) that
+    /// can be decoded and uploaded on a background loader thread.
+    #[must_use]
+    pub fn is_preloadable_spritesheet(bytes: &[u8]) -> bool {
+        let mut r = BinReader::new(bytes);
+        let Ok(version_magic) = r.read_nul_string(MAX_MAGIC_STRING, "tex_version_magic") else {
+            return false;
+        };
+        if !matches!(
+            version_magic.as_str(),
+            "TEXV0001" | "TEXV0002" | "TEXV0003" | "TEXV0004" | "TEXV0005"
+        ) {
+            return false;
+        }
+        let Ok(info_magic) = r.read_nul_string(MAX_MAGIC_STRING, "tex_info_magic") else {
+            return false;
+        };
+        if info_magic != "TEXI0001" {
+            return false;
+        }
+        let Ok(_format_id) = r.read_u32("texi_format") else {
+            return false;
+        };
+        let Ok(flags_raw) = r.read_u32("texi_flags") else {
+            return false;
+        };
+        if (flags_raw & TEX_FLAG_IS_VIDEO_TEXTURE) != 0 {
+            return false;
+        }
+        for _ in 0..5 {
+            if r.read_u32("texi_dim").is_err() {
+                return false;
+            }
+        }
+        let Ok(container_magic) = r.read_nul_string(MAX_MAGIC_STRING, "texb_magic") else {
+            return false;
+        };
+        let container_version = match container_magic.as_str() {
+            "TEXB0001" => TexContainerVersion::V1,
+            "TEXB0002" => TexContainerVersion::V2,
+            "TEXB0003" => TexContainerVersion::V3,
+            "TEXB0004" => TexContainerVersion::V4,
+            _ => return false,
+        };
+        let Ok(image_count) = r.read_u32("texb_image_count") else {
+            return false;
+        };
+        if image_count == 0 {
+            return false;
+        }
+        let free_image_format = match container_version {
+            TexContainerVersion::V1 | TexContainerVersion::V2 => -1,
+            TexContainerVersion::V3 | TexContainerVersion::V4 => {
+                let Ok(fmt) = r.read_i32("texb_free_image_fmt") else {
+                    return false;
+                };
+                fmt
+            }
+        };
+        if matches!(container_version, TexContainerVersion::V4) {
+            let Ok(flag) = r.read_u32("texb_is_video_mp4") else {
+                return false;
+            };
+            if flag != 0 && free_image_format == -1 {
+                return false;
+            }
+        }
+        (flags_raw & TEX_FLAG_IS_GIF) != 0 || image_count > 1
+    }
+
     /// Parses a `.tex` binary buffer from memory.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut r = BinReader::new(bytes);
@@ -927,10 +998,12 @@ mod tests {
     fn preload_header_peek_skips_gifs_videos_and_multi_image_sheets() {
         let single = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0u8; 64]);
         assert!(TexFile::is_preloadable_single_image(&single));
+        assert!(!TexFile::is_preloadable_spritesheet(&single));
 
         let gif_flagged =
             build_synthetic_tex_v3(0, TEX_FLAG_IS_GIF, 4, 4, 4, 4, -1, false, &[0u8; 64]);
         assert!(!TexFile::is_preloadable_single_image(&gif_flagged));
+        assert!(TexFile::is_preloadable_spritesheet(&gif_flagged));
 
         let vid_flagged = build_synthetic_tex_v3(
             0,
@@ -944,6 +1017,7 @@ mod tests {
             &[0u8; 64],
         );
         assert!(!TexFile::is_preloadable_single_image(&vid_flagged));
+        assert!(!TexFile::is_preloadable_spritesheet(&vid_flagged));
 
         let mut mp4_v4 = Vec::new();
         mp4_v4.extend_from_slice(b"TEXV0005\0TEXI0001\0");
@@ -957,5 +1031,6 @@ mod tests {
         mp4_v4.extend_from_slice(&(-1i32).to_le_bytes());
         mp4_v4.extend_from_slice(&1u32.to_le_bytes()); // is_video_mp4 = 1
         assert!(!TexFile::is_preloadable_single_image(&mp4_v4));
+        assert!(!TexFile::is_preloadable_spritesheet(&mp4_v4));
     }
 }

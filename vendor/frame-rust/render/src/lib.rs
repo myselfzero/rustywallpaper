@@ -42,7 +42,7 @@ pub use music::{
 };
 pub use particles::ParticleLayer;
 pub use scene_renderer::{
-    SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig,
+    PreparedScene, SceneAlignment, SceneLoadReport, SceneMonitorSurface, SceneQualityConfig,
     SceneRenderer,
 };
 pub use shader_wallpaper::ShaderWallpaper;
