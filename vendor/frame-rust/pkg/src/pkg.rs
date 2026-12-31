@@ -58,7 +58,128 @@ impl PkgEntry {
     }
 }
 
-/// Parsed Wallpaper Engine `.pkg` archive backed by an owned byte buffer for zero-copy slicing.
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: *mut c_void,
+            attrs: *const c_void,
+            protect: u32,
+            max_size_high: u32,
+            max_size_low: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            mapping: *mut c_void,
+            access: u32,
+            offset_high: u32,
+            offset_low: u32,
+            bytes_to_map: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(base: *const c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct WinMmap {
+        ptr: *const u8,
+        len: usize,
+        mapping: *mut c_void,
+    }
+
+    // SAFETY: The mapped view is strictly read-only and immutable for the lifetime of `WinMmap`.
+    unsafe impl Send for WinMmap {}
+    unsafe impl Sync for WinMmap {}
+
+    impl std::fmt::Debug for WinMmap {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WinMmap").field("len", &self.len).finish()
+        }
+    }
+
+    impl WinMmap {
+        pub fn open(path: &Path) -> io::Result<Option<Self>> {
+            let file = File::open(path)?;
+            let meta = file.metadata()?;
+            let len_u64 = meta.len();
+            if len_u64 == 0 {
+                return Ok(None);
+            }
+            let len = usize::try_from(len_u64)
+                .map_err(|_| io::Error::other("file too large to map"))?;
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle().cast(),
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+            if ptr.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    let _ = CloseHandle(mapping);
+                }
+                return Err(err);
+            }
+            Ok(Some(Self {
+                ptr: ptr.cast::<u8>(),
+                len,
+                mapping,
+            }))
+        }
+
+        #[inline]
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for WinMmap {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = UnmapViewOfFile(self.ptr.cast());
+                let _ = CloseHandle(self.mapping);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PkgBacking {
+    Owned(Vec<u8>),
+    #[cfg(windows)]
+    Mapped(win_mmap::WinMmap),
+}
+
+impl PkgBacking {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            #[cfg(windows)]
+            Self::Mapped(m) => m.as_slice(),
+        }
+    }
+}
+
+/// Parsed Wallpaper Engine `.pkg` archive backed by a read-only memory mapping (Windows)
+/// or owned byte buffer for zero-copy slicing without loading untouched entries into RAM.
 #[derive(Debug)]
 pub struct PkgArchive {
     version: PkgVersion,
@@ -66,12 +187,19 @@ pub struct PkgArchive {
     data_base_offset: usize,
     entries: Vec<PkgEntry>,
     index: HashMap<String, usize>,
-    bytes: Vec<u8>,
+    backing: PkgBacking,
 }
 
 impl PkgArchive {
-    /// Loads and parses a `.pkg` file from disk.
+    /// Loads and parses a `.pkg` file from disk, memory-mapping it read-only on Windows so
+    /// only the small TOC header and actually accessed entries are faulted from disk.
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            if let Ok(Some(mapped)) = win_mmap::WinMmap::open(path) {
+                return Self::from_backing(PkgBacking::Mapped(mapped));
+            }
+        }
         let bytes = fs::read(path).map_err(|source| PkgError::Io {
             path: path.to_path_buf(),
             source,
@@ -81,8 +209,13 @@ impl PkgArchive {
 
     /// Parses a `.pkg` archive from an in-memory byte vector.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let total_len = bytes.len();
-        let mut reader = BinReader::new(&bytes);
+        Self::from_backing(PkgBacking::Owned(bytes))
+    }
+
+    fn from_backing(backing: PkgBacking) -> Result<Self> {
+        let slice = backing.as_slice();
+        let total_len = slice.len();
+        let mut reader = BinReader::new(slice);
 
         let magic = reader.read_len_prefixed_string(MAX_MAGIC_LEN, "pkg_magic")?;
         let version = PkgVersion::parse_magic(&magic)
@@ -144,7 +277,7 @@ impl PkgArchive {
             data_base_offset,
             entries,
             index,
-            bytes,
+            backing,
         })
     }
 
@@ -183,7 +316,7 @@ impl PkgArchive {
     /// Returns the zero-copy byte slice for a given [`PkgEntry`].
     #[must_use]
     pub fn entry_bytes(&self, entry: &PkgEntry) -> &[u8] {
-        &self.bytes[entry.absolute_offset..entry.absolute_offset + entry.length]
+        &self.backing.as_slice()[entry.absolute_offset..entry.absolute_offset + entry.length]
     }
 
     /// Safely extracts every entry in this archive under `dest_dir`, rejecting any path
@@ -300,6 +433,32 @@ mod tests {
             archive.get_bytes("materials/bg.tex"),
             Some(b"TEXV0005\0dummy".as_slice())
         );
+    }
+
+    #[test]
+    fn opens_pkg_file_via_zero_copy_mapping_and_releases_handle_on_drop() {
+        let pkg_bytes = build_synthetic_pkg(
+            "PKGV0002",
+            &[
+                ("scene.json", br#"{"objects":[]}"#),
+                ("materials/test.tex", b"TEXV0005\0mapped_payload"),
+            ],
+        );
+        let path = std::env::temp_dir().join(format!(
+            "frame-pkg-mmap-test-{}.pkg",
+            std::process::id()
+        ));
+        fs::write(&path, &pkg_bytes).expect("write temp pkg");
+        {
+            let archive = PkgArchive::open(&path).expect("open mapped pkg");
+            assert_eq!(archive.entries().len(), 2);
+            assert_eq!(
+                archive.get_bytes("materials/test.tex"),
+                Some(b"TEXV0005\0mapped_payload".as_slice())
+            );
+        }
+        // Deleting immediately after drop confirms the Win32 file mapping handle was released.
+        fs::remove_file(&path).expect("remove temp pkg after drop");
     }
 
     #[test]
