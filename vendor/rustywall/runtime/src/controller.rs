@@ -3342,18 +3342,27 @@ impl Controller {
             let events = self.targets[index].coalescer.event_generation;
             let leases = self.targets[index].coalescer.lease_generation;
             let hints = self.targets[index].coalescer.discovery_generation;
+            let prev_state = self.targets[index].coalescer.state;
+            let next_state = if accepted {
+                CoverageState::Covered
+            } else if snapshot.complete {
+                snapshot.result.state
+            } else if prev_state != CoverageState::Unknown {
+                // Keep the last verified coverage state while re-sampling an interrupted
+                // window enumeration instead of transiently dropping back to Unknown.
+                prev_state
+            } else {
+                CoverageState::Unknown
+            };
             self.targets[index].coalescer.publish(
                 events,
                 leases,
-                if accepted {
-                    CoverageState::Covered
-                } else if snapshot.complete {
-                    snapshot.result.state
-                } else {
-                    CoverageState::Unknown
-                },
+                next_state,
                 hints,
             );
+            if !snapshot.complete {
+                self.targets[index].coalescer.discover(now_us());
+            }
             if in_session && looks_covered && !drained {
                 // Unrelated messages were waiting (a web page posts its own), and no window
                 // event has to follow them: look again.
@@ -4521,7 +4530,7 @@ impl Controller {
     pub(crate) fn persist_status_throttled(&mut self) {
         if self
             .last_status_persist
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
             return;
         }
@@ -5008,6 +5017,7 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "status" => Ok(self.snapshot(false)),
+            "status-lite" => Ok(self.snapshot_lite()),
             "diagnostics" => Ok(self.snapshot(true)),
             "fix-fit" => {
                 wallpaper::set_wallpaper_fit_fill()?;

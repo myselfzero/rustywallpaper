@@ -360,19 +360,19 @@ impl Controller {
             .as_ref()
             .map(|m| m.audio_muted_effective())
             .unwrap_or(self.config.settings.audio.muted);
-        // frame-rust spectrum port: 128-element WE-shaped array, present only
-        // while analysis runs (silent snapshot otherwise) so status polling
-        // stays cheap when audio is off.
+        // frame-rust spectrum port: 128-element WE-shaped array, populated only
+        // when audio analysis is active with non-silent samples so status polling
+        // never serializes 128 zeros on every tick.
         let audio_spectrum_json = {
-            let snap = self
-                .media
-                .as_ref()
-                .map(|m| m.audio_spectrum())
-                .unwrap_or_default();
             let mut arr = Json::array();
-            for v in snap.to_we_web_128() {
-                let v = if v.is_finite() { v } else { 0.0 };
-                arr.push(Json::Number(f64::from(v)));
+            if let Some(snap) = self.media.as_ref().map(|m| m.audio_spectrum()) {
+                let bins = snap.to_we_web_128();
+                if bins.iter().any(|&v| v.is_finite() && v > 0.0) {
+                    for v in bins {
+                        let v = if v.is_finite() { v } else { 0.0 };
+                        arr.push(Json::Number(f64::from(v)));
+                    }
+                }
             }
             arr
         };
@@ -628,6 +628,128 @@ impl Controller {
                 }
             }
         }
+        value
+    }
+
+    /// Compact status payload (~0.8-1.2 KB vs ~14 KB full `snapshot`) for routine UI
+    /// polling on non-Performance tabs: omits 128-bin audio spectrum, startup timeline,
+    /// CPU history, memory attribution, and full per-output assignment settings.
+    pub(crate) fn snapshot_lite(&mut self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("state", self.state.clone())
+            .set("error", self.error.clone())
+            .set("paused_by_app_rule", self.paused_by_app_rule)
+            .set("elapsed_seconds", self.started.elapsed().as_secs_f64())
+            .set("hibernated", self.hibernated)
+            .set(
+                "scene_loading",
+                self.scene.as_ref().is_some_and(|s| s.is_loading()),
+            );
+        let mut cfg = Json::object();
+        cfg.set("path", self.config.path.clone())
+            .set("fit", self.config.fit.clone())
+            .set("active", self.config.active);
+        let mut assigns = Json::array();
+        for a in &self.config.assignments {
+            let mut item = Json::object();
+            item.set("monitor", a.monitor.clone())
+                .set("path", a.path.clone());
+            assigns.push(item);
+        }
+        cfg.set("assignments", assigns);
+        value.set("configuration", cfg);
+
+        let mut mask = self.policy.gates;
+        let mut rows = Json::array();
+        for target in &self.targets {
+            let mut gates = target.media.admission.read(true, None).effective(now_us());
+            if target.hidden {
+                gates |= DESKTOP_COVERED;
+            }
+            mask |= gates;
+            let presenting = target.dynamic
+                && target.ready
+                && target.mapping.bounds.right > target.mapping.bounds.left
+                && !target.host.window().0.is_null()
+                && unsafe { IsWindowVisible(target.host.window()) }.as_bool()
+                && (target.media.presentation_recent(now_us())
+                    || (target.kind == "scene"
+                        && self.scene.is_some()
+                        && !target.hidden
+                        && target.local_mask == 0
+                        && !target.released)
+                    || (target.kind == "web"
+                        && self.web.is_some()
+                        && !self.web_covered
+                        && target.local_mask == 0
+                        && !target.released));
+            let mut row = Json::object();
+            row.set("monitor", target.mapping.monitor.clone())
+                .set("primary", target.mapping.primary)
+                .set("presenting", presenting)
+                .set(
+                    "width",
+                    f64::from(target.mapping.bounds.right - target.mapping.bounds.left),
+                )
+                .set(
+                    "height",
+                    f64::from(target.mapping.bounds.bottom - target.mapping.bounds.top),
+                )
+                .set("left", f64::from(target.mapping.bounds.left))
+                .set("top", f64::from(target.mapping.bounds.top))
+                .set("pause_reason", pause_reason_for(gates, self.policy.gates));
+            rows.push(row);
+        }
+        value.set("gates", f64::from(mask)).set("outputs", rows);
+
+        let blocker = if self.state == "static-fallback" {
+            "static-fallback"
+        } else if (mask & (SUSPENDING | LOCKED | REMOTE | policy::DISPLAY_OFF)) != 0 {
+            "system"
+        } else if (mask & policy::RESOURCE_PRESSURE) != 0 {
+            "resource-pressure"
+        } else if (mask & PAUSED) != 0 {
+            "paused"
+        } else if (mask & FULLSCREEN) != 0 {
+            "fullscreen"
+        } else if (mask & DESKTOP_COVERED) != 0 {
+            "covered"
+        } else {
+            ""
+        };
+        let blocker_text = match blocker {
+            "static-fallback" => "Showing the static wallpaper; playback fell back.",
+            "system" => "Windows is sleeping, the display is off, or this is a remote session.",
+            "resource-pressure" => "Paused due to system memory pressure.",
+            "paused" => "Paused.",
+            "fullscreen" => "Paused while a fullscreen app is active.",
+            "covered" => "Paused while the desktop is covered.",
+            _ => "",
+        };
+        value
+            .set("blocker", blocker)
+            .set("blocker_text", blocker_text);
+
+        let mut counters = Json::object();
+        let presents = self
+            .media
+            .as_ref()
+            .map(|m| m.presents_count())
+            .or_else(|| self.scene.as_ref().map(|s| s.paints()))
+            .unwrap_or(0);
+        counters.set("presents", presents as f64);
+        value.set("lifetime_counters", counters);
+
+        if let Some(mem) = rustywall_win::process::sample_current() {
+            let mut pm = Json::object();
+            pm.set("private_commit_bytes", mem.private_bytes as f64);
+            value.set("process_memory", pm);
+        }
+        value.set("taskbar", self.taskbar.status_json());
+        value.set("taskbar_hud", self.taskbar_hud.status_json());
+        value.set("widgets", self.widgets.status_json());
+        value.set("start_menu", self.start_menu.status_json());
         value
     }
 
@@ -1023,7 +1145,8 @@ impl Controller {
                         let response = match Command::parse(&raw) {
                             Ok(command) => {
                                 let verb = command.verb.clone();
-                                let heavy = !matches!(verb.as_str(), "status" | "diagnostics");
+                                let heavy =
+                                    !matches!(verb.as_str(), "status" | "status-lite" | "diagnostics");
                                 let boosted_priority = heavy && self.boot_boost_until.is_none();
                                 if heavy {
                                     // Heavy loads (e.g. .pkg scene unpack + DX12 shader compile)

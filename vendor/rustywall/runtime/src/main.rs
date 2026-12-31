@@ -261,7 +261,7 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
     };
     if matches!(
         command.verb.as_str(),
-        "status" | "diagnostics" | "restore" | "stop" | "pause" | "resume"
+        "status" | "status-lite" | "diagnostics" | "restore" | "stop" | "pause" | "resume"
     ) {
         let mut value = not_running_status();
         if command.verb == "restore" {

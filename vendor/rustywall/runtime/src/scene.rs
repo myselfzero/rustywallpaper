@@ -136,6 +136,13 @@ impl Painter {
         }
     }
 
+    fn is_idle_parkable(&self) -> bool {
+        match self {
+            Self::Scene(scene) => scene.is_idle_parkable(),
+            Self::Shader(shader) => shader.is_static(),
+        }
+    }
+
     fn needs_cursor_tracking(&self) -> bool {
         match self {
             Self::Scene(scene) => scene.needs_cursor_tracking(),
@@ -270,6 +277,9 @@ pub(crate) struct SceneSession {
     /// `SceneRenderer::is_strictly_static`) has been painted and the session is now
     /// parked: it presents nothing until something it shows changes.
     still_painted: bool,
+    /// Input-driven scene (e.g. parallax-only) parked at 0 FPS after cursor inactivity.
+    idle_parked: bool,
+    last_input_at: Instant,
     /// Frames `present()` has advanced. Counts a paint that settles straight
     /// back into the park so the runtime can refresh coverage once after it.
     paints: Cell<u64>,
@@ -576,6 +586,8 @@ impl SceneSession {
             cursor_over_desktop: false,
             button_down: false,
             still_painted: false,
+            idle_parked: false,
+            last_input_at: Instant::now(),
             paints: Cell::new(0),
         };
         // Launch off-thread scene preparation for each unique scene path so the IPC/message
@@ -747,6 +759,8 @@ impl SceneSession {
             self.last_frame = Instant::now();
             self.next_due = Instant::now();
             self.still_painted = false;
+            self.idle_parked = false;
+            self.last_input_at = Instant::now();
             self.present();
             self.settle_if_still();
         }
@@ -901,6 +915,8 @@ impl SceneSession {
         }
         self.refresh_auxiliary_monitors(dropped_sound);
         self.still_painted = false;
+        self.idle_parked = false;
+        self.last_input_at = Instant::now();
         if self.has_any_renderer() {
             self.present();
             self.settle_if_still();
@@ -936,6 +952,18 @@ impl SceneSession {
             && self.renderers.iter().flatten().all(Painter::is_static)
     }
 
+    /// All renderers of this session have no autonomous time animation and only
+    /// respond to cursor movement (`SceneRenderer::is_idle_parkable`).
+    fn idle_parkable(&self) -> bool {
+        !self.is_loading()
+            && self.renderers.iter().any(Option::is_some)
+            && self
+                .renderers
+                .iter()
+                .flatten()
+                .all(Painter::is_idle_parkable)
+    }
+
     /// After a paint of a strictly static scene: let the GPU finish, hand the
     /// pages back and park the session. A still wallpaper then costs what a
     /// still picture does, as frame-rust's own runner does after its first frame.
@@ -944,6 +972,7 @@ impl SceneSession {
             self.gpu.wait_idle();
             rustywall_win::process::trim_working_set();
             self.still_painted = true;
+            self.idle_parked = false;
         }
     }
 
@@ -1042,6 +1071,8 @@ impl SceneSession {
             self.spawn_load(index);
         }
         self.still_painted = false;
+        self.idle_parked = false;
+        self.last_input_at = Instant::now();
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool) {
@@ -1060,6 +1091,8 @@ impl SceneSession {
         if changed {
             // A still scene may have changed while this monitor was hidden.
             self.still_painted = false;
+            self.idle_parked = false;
+            self.last_input_at = Instant::now();
             self.apply_pause();
         }
     }
@@ -1070,6 +1103,8 @@ impl SceneSession {
             self.last_frame = Instant::now();
             // a resume paints again, also for a still scene that was parked
             self.still_painted = false;
+            self.idle_parked = false;
+            self.last_input_at = Instant::now();
             if paused && !self.is_loading() {
                 // A paused scene should cost only the frame it leaves on screen: hand back
                 // the script heap and the pages the load touched, as frame-tools does on pause.
@@ -1117,6 +1152,11 @@ impl SceneSession {
         // what a still picture does, as frame-rust's own runner does.
         if self.still_painted {
             return Some(self.last_frame + STILL_POLL);
+        }
+        if self.idle_parked {
+            // Input-driven parallax scene parked at 0 FPS: lightweight 60 ms cursor poll wakes
+            // immediately on pointer movement while keeping GPU utilization at 0%.
+            return Some(self.last_frame + Duration::from_millis(60));
         }
         Some(self.next_due)
     }
@@ -1241,13 +1281,22 @@ impl SceneSession {
         let before = (self.cursor, self.button_down);
         self.update_cursor();
         let inputs_changed = before != (self.cursor, self.button_down);
-        if self.still_painted && !inputs_changed && triggers == 0 {
-            // Parked still scene: nothing it shows has changed, so nothing is painted. The next
-            // look is due STILL_POLL later (`next_frame_due`).
+        if inputs_changed || triggers > 0 {
+            self.last_input_at = now;
+            self.idle_parked = false;
+        }
+        if (self.still_painted || self.idle_parked) && !inputs_changed && triggers == 0 {
+            // Parked still or input-idle scene: nothing it shows has changed, so nothing is painted.
             return;
         }
         self.present();
         self.settle_if_still();
+        if !self.still_painted
+            && self.idle_parkable()
+            && now.saturating_duration_since(self.last_input_at) >= Duration::from_millis(350)
+        {
+            self.idle_parked = true;
+        }
     }
 }
 
