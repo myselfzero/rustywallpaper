@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// State-folder children that are pure cache.
 const CACHE_DIRS: &[&str] = &[
+    "cache",
     "posters",
     "store",
     "workshop",
@@ -28,13 +29,17 @@ fn root() -> PathBuf {
 
 /// The cache paths that exist right now.
 pub fn targets() -> Vec<PathBuf> {
-    CACHE_DIRS
+    let mut paths: Vec<PathBuf> = CACHE_DIRS
         .iter()
         .chain(CACHE_FILES.iter())
         .chain(WHEEL_FILES.iter())
         .map(|name| root().join(name))
-        .filter(|path| path.exists())
-        .collect()
+        .collect();
+    // Also include frame-rust's translated WGSL shader cache under %LOCALAPPDATA%.
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(PathBuf::from(local).join("frame-rust").join("shader-cache"));
+    }
+    paths.into_iter().filter(|path| path.exists()).collect()
 }
 
 /// Size of one cache path in bytes (files summed recursively).

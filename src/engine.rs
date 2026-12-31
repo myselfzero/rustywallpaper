@@ -460,6 +460,18 @@ pub fn status_live() -> Option<Now> {
     send_direct(id, &cmd).ok().map(now_from_value)
 }
 
+/// Compact live status for routine UI polling (~1 KB vs ~14 KB full snapshot) when not on
+/// Performance/Desktop pages. Never spawns the engine.
+pub fn status_live_lite() -> Option<Now> {
+    let id = identity()?;
+    if !rustywall_win::ipc::pipe_present(id) {
+        return None;
+    }
+    let mut cmd = rustywall_core::config::Command::default();
+    cmd.verb = "status-lite".into();
+    send_direct(id, &cmd).ok().map(now_from_value)
+}
+
 /// Writes the settings document the runtime reads (`--settings-file`) into the state dir and
 /// returns its path.
 pub fn write_settings(settings: &Value) -> Result<PathBuf, String> {
@@ -504,10 +516,20 @@ pub fn write_payload(name: &str, payload: &Value) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Sends a desktop-tool config verb with a payload file (`<verb>` is the
-/// engine verb, e.g. `taskbar-config`; the `--` flag is added here).
-/// Payload-less verbs (restore/open/close/toggle) pass `None`.
+/// Sends a desktop-tool config verb with an optional JSON payload (`<verb>` is the
+/// engine verb, e.g. `taskbar-config`). When the engine pipe is already up, sends the
+/// payload directly in memory over NamedPipe with zero temp-file disk I/O; falls back
+/// to the file-backed CLI path only when the engine must be spawned cold.
 pub fn send_config(verb: &str, payload: Option<&Value>) -> Result<Value, String> {
+    if let Some(id) = identity().filter(|id| rustywall_win::ipc::pipe_present(id)) {
+        let mut cmd = rustywall_core::config::Command::default();
+        cmd.verb = verb.to_string();
+        if let Some(p) = payload {
+            let text = serde_json::to_string(p).map_err(|e| e.to_string())?;
+            cmd.payload = rustywall_core::Json::parse(&text).map_err(|e| e.to_string())?;
+        }
+        return send_direct(id, &cmd);
+    }
     let flag = format!("--{verb}");
     match payload {
         Some(p) => {
@@ -520,12 +542,21 @@ pub fn send_config(verb: &str, payload: Option<&Value>) -> Result<Value, String>
 }
 
 /// Sends a scene-targeted config verb (`scene-properties` / `scene-options`) along with
-/// the target scene folder so the engine only rebuilds that specific scene.
+/// the target scene folder so the engine only rebuilds that specific scene. Uses direct
+/// in-memory NamedPipe IPC (zero disk I/O) whenever the engine is already running.
 pub fn send_config_for_path(verb: &str, path: &Path, payload: &Value) -> Result<Value, String> {
+    let path_str = path.to_string_lossy().into_owned();
+    if let Some(id) = identity().filter(|id| rustywall_win::ipc::pipe_present(id)) {
+        let mut cmd = rustywall_core::config::Command::default();
+        cmd.verb = verb.to_string();
+        cmd.path = path_str;
+        let text = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        cmd.payload = rustywall_core::Json::parse(&text).map_err(|e| e.to_string())?;
+        return send_direct(id, &cmd);
+    }
     let flag = format!("--{verb}");
     let file = write_payload(verb, payload)?;
     let file = file.to_string_lossy().into_owned();
-    let path_str = path.to_string_lossy().into_owned();
     call(&[&flag, "--payload-file", &file, "--path", &path_str])
 }
 
@@ -599,6 +630,16 @@ pub fn assign_monitors(assignments: &[Value], monitor_mode: &str) -> Result<Valu
 }
 
 pub fn set_settings(settings: &Value) -> Result<Value, String> {
+    if let Some(id) = identity().filter(|id| rustywall_win::ipc::pipe_present(id)) {
+        let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        let json = rustywall_core::Json::parse(&text).map_err(|e| e.to_string())?;
+        let parsed = rustywall_core::settings::PlaybackSettings::parse(&json)
+            .map_err(|e| e.to_string())?;
+        let mut cmd = rustywall_core::config::Command::default();
+        cmd.verb = "settings".into();
+        cmd.settings = parsed;
+        return send_direct(id, &cmd);
+    }
     let file = write_settings(settings)?;
     let file = file.to_string_lossy().into_owned();
     call(&["--settings", "--settings-file", &file])

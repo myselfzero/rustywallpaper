@@ -1211,11 +1211,21 @@ impl Studio {
                 .ok();
             loop {
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
+                let want_full = this
+                    .update(cx, |this, _| {
+                        matches!(this.page, layout::PAGE_PERFORMANCE | layout::PAGE_DESKTOP)
+                    })
+                    .unwrap_or(false);
                 let (now, stamp) = cx
                     .background_executor()
-                    .spawn(async {
-                        // Use status_live() so a stopped engine is never respawned every 1.2 s.
-                        let now = engine::status_live();
+                    .spawn(async move {
+                        // Use compact status-lite (~1 KB) off Performance/Desktop pages and
+                        // full status only where telemetry charts/counters are shown.
+                        let now = if want_full {
+                            engine::status_live()
+                        } else {
+                            engine::status_live_lite()
+                        };
                         let stamp = std::fs::metadata(library_dir())
                             .and_then(|m| m.modified())
                             .ok();
@@ -2741,25 +2751,57 @@ impl Studio {
         }
         let generation = self.glass.generation();
         cx.spawn_in(window, async move |this, cx| loop {
-            let Ok(shown) = this.update(cx, |this, _| this.glass.shown()) else {
+            let Ok((shown, minimized)) = this.update_in(cx, |this, window, _| {
+                let hwnd = hwnd_of(window);
+                let min = hwnd != 0
+                    && unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                            windows::Win32::Foundation::HWND(hwnd as *mut _),
+                        )
+                    }
+                    .as_bool();
+                (this.glass.shown(), min)
+            }) else {
                 break;
             };
+            // While Studio is minimized, release HyperGlass (and its D3D11 desktop capture
+            // device + driver worker threads) and re-attach cleanly when restored.
+            if minimized {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.glass_shown {
+                        this.glass.stop();
+                        this.set_glass_shown(false, window, cx);
+                        this.glass_started = false;
+                    }
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                continue;
+            }
             let ms = if shown { 500 } else { 50 };
             cx.background_executor()
                 .timer(Duration::from_millis(ms))
                 .await;
-            let Ok(go_on) = this.update_in(cx, |this, window, cx| match this.glass.poll(generation) {
-                Poll::Stop => false,
-                Poll::Starting => true,
-                Poll::Running { first } => {
-                    if first {
-                        this.set_glass_shown(true, window, cx);
-                    }
-                    true
+            let Ok(go_on) = this.update_in(cx, |this, window, cx| {
+                if !this.glass_started && this.look.glass {
+                    this.glass_started = true;
+                    this.start_glass(window, cx);
+                    return false;
                 }
-                Poll::Failed => {
-                    this.set_glass_shown(false, window, cx);
-                    false
+                match this.glass.poll(generation) {
+                    Poll::Stop => false,
+                    Poll::Starting => true,
+                    Poll::Running { first } => {
+                        if first {
+                            this.set_glass_shown(true, window, cx);
+                        }
+                        true
+                    }
+                    Poll::Failed => {
+                        this.set_glass_shown(false, window, cx);
+                        false
+                    }
                 }
             }) else {
                 break;
