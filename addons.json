@@ -3,15 +3,15 @@
     {
       "id": "rustywallpaper",
       "name": "RustyWallpaper",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "license": "MIT",
-      "by": "pham-noah",
-      "source": "https://github.com/pham-noah/rustywallpaper",
+      "by": "myselfzero",
+      "source": "https://github.com/myselfzero/rustywallpaper",
       "files": {
         "x64": {
-          "url": "https://github.com/pham-noah/rustywallpaper/releases/download/v0.6.3/rustywallpaper-0.6.3-x64.zip",
-          "sha256": "cdf104ad052ef4e9af5f704630249f2281d6a059cc878b1da62f46b0cebe3db2",
-          "size": 22272568
+          "url": "https://github.com/myselfzero/rustywallpaper/releases/download/v0.6.4/rustywallpaper-0.6.4-x64.zip",
+          "sha256": "bd69614c4ae3ea07b244e9605dc371a6a7be09b3341ba054d691deaf6c927391",
+          "size": 18566854
         }
       },
       "entry": "rustywallpaper.exe",

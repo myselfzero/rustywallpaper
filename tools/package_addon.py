@@ -27,7 +27,7 @@ RELEASE = os.path.join(TARGET, "release")
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="0.6.3")
+    ap.add_argument("--version", default="0.6.4")
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
     args = ap.parse_args()
     studio = os.path.join(RELEASE, "rustywallpaper.exe")
@@ -52,11 +52,11 @@ def main() -> int:
         "name": "RustyWallpaper",
         "version": args.version,
         "license": "MIT",
-        "by": "pham-noah",
-        "source": "https://github.com/pham-noah/rustywallpaper",
+        "by": "myselfzero",
+        "source": "https://github.com/myselfzero/rustywallpaper",
         "files": {
             "x64": {
-                "url": f"https://github.com/pham-noah/rustywallpaper/releases/download/v{args.version}/{zipname}",
+                "url": f"https://github.com/myselfzero/rustywallpaper/releases/download/v{args.version}/{zipname}",
                 "sha256": h.hexdigest(),
                 "size": size,
             }

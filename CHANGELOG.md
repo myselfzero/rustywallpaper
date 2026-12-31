@@ -2,6 +2,16 @@
 
 What changed in each RustyWallpaper release, newest first. The GitHub release page has the same notes, and the app shows them under Preferences → Updates.
 
+## 0.6.4 - 2026-12-31
+
+Major performance, memory, and responsiveness overhaul:
+
+- **Studio UI smoothness & scrolling**: fixed Installed library mouse-wheel scrolling, added full viewport virtualization for 100+ wallpapers, bounded LRU thumbnail caching, and off-thread 360px static poster generation (eliminating UI jank and 1+ GB image bloat).
+- **Zero-copy `.pkg` & GPU BC1/BC3 texture cache**: `.pkg` archives open via Win32 read-only memory mapping with zero heap copies; large uncompressed scene textures and 8K spritesheets compress on the GPU via WGSL Compute Shaders to BC1/BC3 (PSNR ≥ 40 dB) with a 512 MiB LRU `.rwtex`/`.rwsheet` disk cache. Warm switching of 86 MB / 505 MB-spritesheet scenes drops from >10 s (IPC timeout) to ~0.87 s while cutting peak load Working Set by 72%.
+- **Shared RenderTarget pool & VRAM reduction**: transient effect ping-pong render targets share a `GpuContext`-level `Weak` pool across monitors, coarse-bucket large non-compose effect RTs, reuse free ping-pong slots for stateless FBOs (`blurprecise`), and skip oversized top mip levels on native 4K/5K BC textures — cutting dual-2K Dedicated VRAM from ~1,350+ MB to ~460 MB and Private Commit from 1,427 MB to ~565 MB.
+- **Async scene hot-swap & hibernation**: two-stage off-thread `PreparedScene` loading eliminates `IPC operation timeout` / `Win32=121`; per-monitor incremental swaps preserve unaffected displays; fullscreen/covered hibernation frees GPU memory; input-driven parallax scenes park at 0 FPS when the cursor is still; live Render size presets (100% / 85% / 75% / 65%) apply directly from the inspector.
+- **Leaner IPC, packaging & idle footprint**: added compact `status-lite` polling (-83% payload), direct in-memory NamedPipe settings/config IPC (zero temp JSON disk writes), in-process WGSL shader cache + `wgpu::PipelineCache`, minimized `HyperGlass` teardown, unified Clear cache for `.rwtex`/pipeline/shader caches, and removed unused `rav1e` AV1 encoder bloat (-10.9 MB binary size).
+
 ## 0.6.3 - 2026-12-30
 
 - A standalone copy now updates itself: at start it checks for a newer release and installs it. Preferences → Updates turns that off; copies installed through RustyFiles update through RustyFiles.

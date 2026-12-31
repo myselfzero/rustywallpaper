@@ -6558,14 +6558,14 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustywall-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "windows-core 0.62.2",
 ]
 
 [[package]]
 name = "rustywall-media"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "rustywall-core",
  "rustywall-win",
@@ -6575,7 +6575,7 @@ dependencies = [
 
 [[package]]
 name = "rustywall-win"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "image",
  "rustywall-core",
@@ -6586,7 +6586,7 @@ dependencies = [
 
 [[package]]
 name = "rustywallpaper"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "embed-resource",
  "frame-scene",
@@ -6606,7 +6606,7 @@ dependencies = [
 
 [[package]]
 name = "rustywallpaper-runtime"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "frame-audio",
  "frame-render",
