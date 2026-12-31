@@ -3,6 +3,7 @@
 
 pub mod animated_color;
 pub mod assets;
+pub(crate) mod bc_compress;
 pub mod bone_physics;
 pub mod compare;
 pub mod context;

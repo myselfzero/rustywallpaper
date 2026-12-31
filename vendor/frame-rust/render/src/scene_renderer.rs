@@ -1473,32 +1473,40 @@ impl CompactStageUniforms {
     }
 }
 
-/// Shared pool of off-screen `Rgba8Unorm` render targets reused sequentially across layers and effects.
+/// Thin handle into [`GpuContext`]'s shared `Weak`-backed pool of transient `Rgba8Unorm` render
+/// targets reused sequentially across layers, effects, and monitors.
 ///
-/// Because scene layers execute strictly sequentially (layer `i` finishes writing to `SceneOutput`
-/// before layer `i + 1` starts), sharing `(ping_a, ping_b, fbos...)` across layers slashes RT VRAM/RAM
-/// by 5×–8× on multi-effect scenes with zero aliasing.
+/// Because layers and monitors render strictly sequentially on the shared GPU queue, pooling via
+/// `Weak` references shares `(ping_a, ping_b, fbos...)` across scenes while releasing unused RTs
+/// immediately as soon as no compiled pass retains an `Arc`.
 #[derive(Default)]
-struct RenderTargetPool {
-    slots: HashMap<(u32, u32), Vec<Arc<GpuTexture>>>,
-}
+struct RenderTargetPool;
 
 impl RenderTargetPool {
     fn get_or_alloc(&mut self, gpu: &GpuContext, w: u32, h: u32, slot: usize) -> Arc<GpuTexture> {
-        let key = (w.max(1), h.max(1));
-        let entry = self.slots.entry(key).or_default();
-        while entry.len() <= slot {
-            let idx = entry.len();
-            entry.push(Arc::new(GpuTexture::render_target(
-                gpu,
-                key.0,
-                key.1,
-                OFFSCREEN_FORMAT,
-                &format!("rt-pool-{}x{}-{idx}", key.0, key.1),
-            )));
-        }
-        Arc::clone(&entry[slot])
+        gpu.get_or_alloc_rt(w, h, slot)
     }
+}
+
+/// Rounds large non-compose transient effect render-target dimensions onto a coarse sharing grid
+/// so multi-effect layers of slightly varying sizes (e.g. `2176x968`, `2176x1002`, `2176x1070`)
+/// share a handful of pooled ping-pong render targets instead of allocating dozens of 8-14 MB RTs.
+fn bucket_effect_rt_size(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w.max(h) <= 512 {
+        return (w.max(1), h.max(1));
+    }
+    let snap = |v: u32| -> u32 {
+        let step = if v > 1536 {
+            512
+        } else if v > 512 {
+            256
+        } else {
+            128
+        };
+        let rounded = ((v + step / 2) / step).max(1) * step;
+        rounded.clamp(128, max_dim.max(128))
+    };
+    (snap(w), snap(h))
 }
 
 struct SpriteSheetAnim {
@@ -2213,6 +2221,8 @@ pub struct SceneRenderer {
     /// How the advancing output saw the current frame; `None` before the first one.
     lead_view: Cell<Option<ViewKey>>,
     ubo_scratch: RefCell<Vec<u8>>,
+    pass_scripted_scratch: RefCell<Vec<f32>>,
+    pass_anim_scratch: RefCell<Vec<[f32; 4]>>,
     uniforms: UniformArena,
     report: SceneLoadReport,
 }
@@ -3045,7 +3055,8 @@ impl SceneRenderer {
         });
 
         let mut rt_pool = RenderTargetPool::default();
-        let uniform_arena = UniformArena::new(gpu.device());
+        let uniform_arena =
+            UniformArena::new(gpu.device()).with_pipeline_cache(gpu.pipeline_cache());
         let uniforms = &uniform_arena;
 
         let fallback_white = Arc::new(GpuTexture::solid_rgba(
@@ -4316,11 +4327,16 @@ impl SceneRenderer {
                 // texture sheet; preserve up to `MAX_RT_DIM` detail instead of downscaling to a
                 // smaller preview viewport before skinning.
                 let eff_cap = if has_puppet { MAX_RT_DIM } else { rt_max_dim };
-                cap_rt_dimensions_to(
+                let (cw, ch) = cap_rt_dimensions_to(
                     quad_size[0].round().max(1.0) as u32,
                     quad_size[1].round().max(1.0) as u32,
                     eff_cap,
-                )
+                );
+                if !is_compose && !has_puppet {
+                    bucket_effect_rt_size(cw, ch, eff_cap)
+                } else {
+                    (cw, ch)
+                }
             };
 
             let origin = obj
@@ -5177,7 +5193,7 @@ impl SceneRenderer {
         // pass wrote directly to `PassTarget::FinalSwapchain`.
         let scene_blit = if !used_direct_swapchain_final && let Some(rt) = &scene_rt {
             Some(create_scene_blit_pass(
-                gpu.device(),
+                gpu,
                 rt,
                 target_format,
                 quality.color,
@@ -5320,6 +5336,9 @@ impl SceneRenderer {
             });
 
         uniform_arena.clear_shader_cache();
+        // Persist compiled GPU pipelines when supported by the backend.
+        gpu.save_pipeline_cache();
+
         Ok(Self {
             ortho_width: ortho_w as f32,
             ortho_height: ortho_h as f32,
@@ -5381,6 +5400,8 @@ impl SceneRenderer {
             frame_clock: Cell::new(FrameClock::default()),
             lead_view: Cell::new(None),
             ubo_scratch: RefCell::new(Vec::with_capacity(2048)),
+            pass_scripted_scratch: RefCell::new(Vec::with_capacity(16)),
+            pass_anim_scratch: RefCell::new(Vec::with_capacity(16)),
             uniforms: uniform_arena,
             report,
         })
@@ -5518,6 +5539,67 @@ impl SceneRenderer {
                         .uniforms
                         .iter()
                         .any(|u| is_dynamic_uniform(&u.name))
+            })
+        })
+    }
+
+    /// Returns `true` when the scene has no autonomous time-based animation and only changes
+    /// visually in response to live cursor movement (e.g. parallax-only or pointer-reactive
+    /// static scenes, optionally with deterministic bloom). Such scenes can park at 0 FPS
+    /// while the cursor is stationary and resume immediately when the pointer moves.
+    #[must_use]
+    pub fn is_idle_parkable(&self) -> bool {
+        if self.script_engine.is_some()
+            || !self.video_textures.is_empty()
+            || !self.dynamic_nodes.borrow().is_empty()
+            || self.camera_path.is_some()
+            || self.camera_shake.is_some()
+            || self.uses_audio
+            || self.uses_media
+            || self.uses_pointer_buttons
+            || self.reflection_target.is_some()
+            || self.shadow_map.is_some()
+            || self.ssao_pass.is_some()
+        {
+            return false;
+        }
+        let is_time_uniform = |name: &str| {
+            matches!(
+                name,
+                "g_Time"
+                    | "g_TimeOfDay"
+                    | "g_Daytime"
+                    | "g_Frametime"
+                    | "g_PointerPositionLast"
+                    | "g_PointerState"
+            ) || name.starts_with("g_AudioSpectrum")
+        };
+        self.nodes.iter().all(|node| {
+            let SceneNode::Image(layer) = node else {
+                return false;
+            };
+            if layer.puppet_rig.is_some()
+                || !layer.secondary_puppets.is_empty()
+                || layer.spritesheet.is_some()
+                || layer.text_source.is_some()
+                || layer.timelines.has_any()
+                || layer.passes.len() > 1
+            {
+                return false;
+            }
+            layer.passes.iter().all(|pass| {
+                pass.animated_constants.is_empty()
+                    && pass.scripted_constants.is_empty()
+                    && !pass
+                        .vs_uniforms
+                        .uniforms
+                        .iter()
+                        .any(|u| is_time_uniform(&u.name))
+                    && !pass
+                        .fs_uniforms
+                        .uniforms
+                        .iter()
+                        .any(|u| is_time_uniform(&u.name))
             })
         })
     }
@@ -6934,8 +7016,10 @@ impl SceneRenderer {
         let mut scene_cleared = !self.clear_enabled;
         let mut depth_cleared = false;
         let mut ubo_buf = self.ubo_scratch.borrow_mut();
-        let mut pass_scripted_consts: Vec<f32> = Vec::new();
-        let mut pass_anim_consts: Vec<[f32; 4]> = Vec::new();
+        let mut pass_scripted_consts = self.pass_scripted_scratch.borrow_mut();
+        let mut pass_anim_consts = self.pass_anim_scratch.borrow_mut();
+        pass_scripted_consts.clear();
+        pass_anim_consts.clear();
 
         let flush_scene_draws = |draws: &mut Vec<SceneOutputDraw<'_>>,
                                  enc: &mut wgpu::CommandEncoder,
@@ -9834,6 +9918,23 @@ fn build_layer_effect_passes(
                     OFFSCREEN_FORMAT,
                     &format!("rt-persist-{}-{}", layer_name, fbo.name),
                 ))
+            } else if fw == layer_rt_size.0 && fh == layer_rt_size.1 {
+                // Reuse any free ping-pong slot (e.g. `ping_b` on final `blurprecise` writing
+                // straight to SceneOutput, or `ping_a` when pass 0 reads `primary_tex` directly)
+                // instead of allocating a 3rd full-size RT.
+                let next_will_be_written = !(is_last_effect && !final_to_offscreen);
+                let mut picked = None;
+                for slot in 0..32usize {
+                    let cand = rt_pool.get_or_alloc(gpu, fw, fh, slot);
+                    let busy_prev = Arc::ptr_eq(&cand, &prev_rt);
+                    let busy_next = next_will_be_written && Arc::ptr_eq(&cand, &next_rt);
+                    let busy_fbo = fbo_map.values().any(|f| Arc::ptr_eq(f, &cand));
+                    if !busy_prev && !busy_next && !busy_fbo {
+                        picked = Some(cand);
+                        break;
+                    }
+                }
+                picked.unwrap_or_else(|| rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx))
             } else {
                 rt_pool.get_or_alloc(gpu, fw, fh, 2 + fbo_idx)
             };
@@ -10835,7 +10936,7 @@ fn build_compiled_pass(
         depth_stencil,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: uniforms.pipeline_cache(),
     });
 
     if let Some(err) = pollster::block_on(error_scope.pop()) {
@@ -11041,7 +11142,7 @@ fn create_shadow_map_pass(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
     ShadowMapPass {
         atlas_dim,
@@ -11212,7 +11313,7 @@ fn create_ssao_pass(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
 
     let params_data: [f32; 8] = [
@@ -11315,7 +11416,7 @@ fn create_ssao_pass(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
 
     SsaoPass {
@@ -11332,11 +11433,12 @@ fn create_ssao_pass(
 }
 
 fn create_scene_blit_pass(
-    device: &wgpu::Device,
+    gpu: &GpuContext,
     scene_rt: &GpuTexture,
     target_format: wgpu::TextureFormat,
     color: ColorAdjustments,
 ) -> SceneBlitPass {
+    let device = gpu.device();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("scene-blit-shader"),
         source: wgpu::ShaderSource::Wgsl(SCENE_BLIT_WGSL.into()),
@@ -11431,7 +11533,7 @@ fn create_scene_blit_pass(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
     SceneBlitPass {
         pipeline,
@@ -11521,7 +11623,7 @@ fn create_scene_fog_pass(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("scene-fog-sampler"),
@@ -11714,7 +11816,7 @@ fn create_scene_bloom_pass(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
 
     let additive = wgpu::BlendState {
@@ -11752,7 +11854,7 @@ fn create_scene_bloom_pass(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache: gpu.pipeline_cache(),
     });
 
     SceneBloomPass {
@@ -12032,42 +12134,86 @@ fn preload_scene_textures_parallel(
                     let (ref aliases, ref canonical, ref resolved) = jobs[i];
                     // Inspect the ~50-byte .tex header directly against the borrowed .pkg slice
                     // before any LZ4 decompression so spritesheets, GIFs and embedded MP4s are
-                    // skipped without double-decoding or cloning raw bytes.
-                    let mut maybe_sheet = false;
-                    let tf = assets.with_bytes(resolved, |bytes| {
-                        if TexFile::is_preloadable_single_image(bytes) {
-                            return TexFile::from_bytes(bytes).ok();
-                        }
-                        if TexFile::is_preloadable_spritesheet(bytes) {
-                            maybe_sheet = true;
-                        }
-                        None
-                    });
-                    if maybe_sheet {
-                        if let Ok(mut guard) = sheet_candidates.lock() {
-                            guard.push((canonical.clone(), resolved.clone()));
-                        }
-                        continue;
+                    // skipped without double-decoding or cloning raw bytes. Check the `.rwtex`
+                    // GPU-compressed disk cache first so warm loads skip LZ4/PNG decoding entirely.
+                    enum PreloadWork {
+                        CachedBc(crate::bc_compress::BcTextureData),
+                        Parsed(TexFile, String),
+                        Sheet,
+                        Skip,
                     }
-                    let Some(Some(tf)) = tf else {
-                        continue;
-                    };
-                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    // Leave embedded MP4 video streams (COM STA Media Foundation) and
-                    // spritesheets for their dedicated loader.
-                    if tf.video_mp4_bytes().is_some()
-                        || tf.images.len() > 1
-                        || tf.spritesheet.is_some()
-                    {
-                        continue;
-                    }
-                    if let Ok(gpu_tex) =
-                        GpuTexture::from_tex_file_capped(gpu, &tf, resolved, max_uncompressed_dim)
-                        && let Ok(mut guard) = results.lock()
-                    {
-                        guard.push((aliases.clone(), canonical.clone(), Arc::new(gpu_tex)));
+                    let work = assets
+                        .with_bytes(resolved, |bytes| {
+                            if TexFile::is_preloadable_single_image(bytes) {
+                                let key = crate::bc_compress::tex_cache_key(
+                                    resolved,
+                                    bytes,
+                                    0,
+                                    max_uncompressed_dim,
+                                );
+                                if let Some(bc) = crate::bc_compress::load_cached_bc(&key) {
+                                    return PreloadWork::CachedBc(bc);
+                                }
+                                return match TexFile::from_bytes(bytes) {
+                                    Ok(tf) => PreloadWork::Parsed(tf, key),
+                                    Err(_) => PreloadWork::Skip,
+                                };
+                            }
+                            if TexFile::is_preloadable_spritesheet(bytes) {
+                                return PreloadWork::Sheet;
+                            }
+                            PreloadWork::Skip
+                        })
+                        .unwrap_or(PreloadWork::Skip);
+                    match work {
+                        PreloadWork::Skip => continue,
+                        PreloadWork::Sheet => {
+                            if let Ok(mut guard) = sheet_candidates.lock() {
+                                guard.push((canonical.clone(), resolved.clone()));
+                            }
+                            continue;
+                        }
+                        PreloadWork::CachedBc(bc) => {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let gpu_tex = GpuTexture::from_cached_bc(gpu, &bc, resolved);
+                            if let Ok(mut guard) = results.lock() {
+                                guard.push((
+                                    aliases.clone(),
+                                    canonical.clone(),
+                                    Arc::new(gpu_tex),
+                                ));
+                            }
+                            continue;
+                        }
+                        PreloadWork::Parsed(tf, key) => {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            // Leave embedded MP4 video streams (COM STA Media Foundation) and
+                            // spritesheets for their dedicated loader.
+                            if tf.video_mp4_bytes().is_some()
+                                || tf.images.len() > 1
+                                || tf.spritesheet.is_some()
+                            {
+                                continue;
+                            }
+                            if let Ok(gpu_tex) = GpuTexture::from_tex_file_capped_cached(
+                                gpu,
+                                &tf,
+                                resolved,
+                                max_uncompressed_dim,
+                                Some(&key),
+                            ) && let Ok(mut guard) = results.lock()
+                            {
+                                guard.push((
+                                    aliases.clone(),
+                                    canonical.clone(),
+                                    Arc::new(gpu_tex),
+                                ));
+                            }
+                        }
                     }
                 }
             });
@@ -12099,71 +12245,186 @@ fn preload_scene_textures_parallel(
             if spritesheet_cache.contains_key(&canonical) {
                 continue;
             }
-            let parsed = assets.with_bytes(&resolved, |bytes| TexFile::from_bytes(bytes).ok());
-            let Some(Some(mut parsed_tex)) = parsed else {
-                continue;
-            };
-            let Some(max_page) = parsed_tex
-                .spritesheet
-                .as_ref()
-                .filter(|s| !s.frames.is_empty())
-                .map(|s| {
-                    s.frames
-                        .iter()
-                        .map(|f| f.image_id as usize)
-                        .max()
-                        .unwrap_or(0)
-                        .min(parsed_tex.images.len().saturating_sub(1))
-                })
-            else {
-                continue;
-            };
-            let mut pages = Vec::with_capacity(max_page + 1);
-            let mut page_sizes = Vec::with_capacity(max_page + 1);
-            let mut is_bc = false;
-            for p in 0..=max_page {
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                let orig_page_size = parsed_tex
-                    .images
-                    .get(p)
-                    .and_then(|im| im.mipmaps.first())
-                    .filter(|m| m.width > 0 && m.height > 0 && parsed_tex.free_image_format < 0)
-                    .map(|m| (m.width, m.height));
-                if let Ok(ptex) = GpuTexture::from_tex_image_capped(
-                    gpu,
-                    &parsed_tex,
-                    p,
-                    &format!("{resolved}#page{p}"),
-                    max_uncompressed_dim,
-                ) {
-                    if p == 0 {
-                        is_bc = ptex.is_bc_compressed;
-                    }
-                    page_sizes.push(orig_page_size.unwrap_or(ptex.natural_size));
-                    pages.push(Arc::new(ptex));
-                }
-                if let Some(im) = parsed_tex.images.get_mut(p) {
-                    im.mipmaps.clear();
-                    im.mipmaps.shrink_to_fit();
-                }
+            enum SheetWork {
+                Cached {
+                    meta: crate::bc_compress::CachedSpriteSheetMeta,
+                    pages: Vec<crate::bc_compress::BcTextureData>,
+                },
+                Parsed {
+                    tex: TexFile,
+                    sheet_key: String,
+                    page_keys: Vec<String>,
+                },
+                Skip,
             }
-            if !cancel.load(std::sync::atomic::Ordering::Acquire) && !pages.is_empty() {
-                if is_bc {
-                    stats.bc_textures += 1;
-                } else {
-                    stats.uncompressed_textures += 1;
-                }
-                if let Some(sheet) = parsed_tex.spritesheet.take() {
-                    spritesheet_cache.insert(
-                        canonical,
-                        PreloadedSpriteSheet {
-                            frames: sheet.frames,
-                            page_sizes,
-                            pages,
-                        },
+            let work = assets
+                .with_bytes(&resolved, |bytes| {
+                    let sheet_key = crate::bc_compress::tex_cache_key(
+                        &resolved,
+                        bytes,
+                        usize::MAX,
+                        max_uncompressed_dim,
                     );
+                    if let Some(meta) = crate::bc_compress::load_cached_spritesheet(&sheet_key) {
+                        let mut cached_pages = Vec::with_capacity(meta.page_sizes.len());
+                        let mut all_hit = true;
+                        for p in 0..meta.page_sizes.len() {
+                            let pk = crate::bc_compress::tex_cache_key(
+                                &resolved,
+                                bytes,
+                                p,
+                                max_uncompressed_dim,
+                            );
+                            if let Some(bc) = crate::bc_compress::load_cached_bc(&pk) {
+                                cached_pages.push(bc);
+                            } else {
+                                all_hit = false;
+                                break;
+                            }
+                        }
+                        if all_hit {
+                            return SheetWork::Cached {
+                                meta,
+                                pages: cached_pages,
+                            };
+                        }
+                    }
+                    let Ok(parsed_tex) = TexFile::from_bytes(bytes) else {
+                        return SheetWork::Skip;
+                    };
+                    let page_keys = (0..parsed_tex.images.len())
+                        .map(|p| {
+                            crate::bc_compress::tex_cache_key(
+                                &resolved,
+                                bytes,
+                                p,
+                                max_uncompressed_dim,
+                            )
+                        })
+                        .collect();
+                    SheetWork::Parsed {
+                        tex: parsed_tex,
+                        sheet_key,
+                        page_keys,
+                    }
+                })
+                .unwrap_or(SheetWork::Skip);
+            match work {
+                SheetWork::Skip => continue,
+                SheetWork::Cached {
+                    meta,
+                    pages: bc_pages,
+                } => {
+                    let mut pages = Vec::with_capacity(bc_pages.len());
+                    for (p, bc) in bc_pages.into_iter().enumerate() {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let ptex = GpuTexture::from_cached_bc(
+                            gpu,
+                            &bc,
+                            &format!("{resolved}#page{p}"),
+                        );
+                        pages.push(Arc::new(ptex));
+                    }
+                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !pages.is_empty() {
+                        stats.bc_textures += 1;
+                        spritesheet_cache.insert(
+                            canonical,
+                            PreloadedSpriteSheet {
+                                frames: meta.frames,
+                                page_sizes: meta.page_sizes,
+                                pages,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                SheetWork::Parsed {
+                    tex: mut parsed_tex,
+                    sheet_key,
+                    page_keys,
+                } => {
+                    let Some(max_page) = parsed_tex
+                        .spritesheet
+                        .as_ref()
+                        .filter(|s| !s.frames.is_empty())
+                        .map(|s| {
+                            s.frames
+                                .iter()
+                                .map(|f| f.image_id as usize)
+                                .max()
+                                .unwrap_or(0)
+                                .min(parsed_tex.images.len().saturating_sub(1))
+                        })
+                    else {
+                        continue;
+                    };
+                    let mut pages = Vec::with_capacity(max_page + 1);
+                    let mut page_sizes = Vec::with_capacity(max_page + 1);
+                    let mut is_bc = false;
+                    let mut all_pages_cached = true;
+                    for p in 0..=max_page {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let orig_page_size = parsed_tex
+                            .images
+                            .get(p)
+                            .and_then(|im| im.mipmaps.first())
+                            .filter(|m| {
+                                m.width > 0 && m.height > 0 && parsed_tex.free_image_format < 0
+                            })
+                            .map(|m| (m.width, m.height));
+                        let pk = page_keys.get(p).map(String::as_str);
+                        if let Ok((ptex, cached)) = GpuTexture::from_tex_image_capped_cached(
+                            gpu,
+                            &parsed_tex,
+                            p,
+                            &format!("{resolved}#page{p}"),
+                            max_uncompressed_dim,
+                            pk,
+                        ) {
+                            if p == 0 {
+                                is_bc = ptex.is_bc_compressed;
+                            }
+                            all_pages_cached &= cached;
+                            page_sizes.push(orig_page_size.unwrap_or(ptex.natural_size));
+                            pages.push(Arc::new(ptex));
+                        } else {
+                            all_pages_cached = false;
+                        }
+                        if let Some(im) = parsed_tex.images.get_mut(p) {
+                            im.mipmaps.clear();
+                            im.mipmaps.shrink_to_fit();
+                        }
+                    }
+                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !pages.is_empty() {
+                        if is_bc {
+                            stats.bc_textures += 1;
+                        } else {
+                            stats.uncompressed_textures += 1;
+                        }
+                        if let Some(sheet) = parsed_tex.spritesheet.take() {
+                            if all_pages_cached && pages.len() == max_page + 1 {
+                                crate::bc_compress::save_cached_spritesheet(
+                                    &sheet_key,
+                                    &crate::bc_compress::CachedSpriteSheetMeta {
+                                        page_sizes: page_sizes.clone(),
+                                        frames: sheet.frames.clone(),
+                                    },
+                                );
+                            }
+                            spritesheet_cache.insert(
+                                canonical,
+                                PreloadedSpriteSheet {
+                                    frames: sheet.frames,
+                                    page_sizes,
+                                    pages,
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -12188,6 +12449,20 @@ fn try_load_or_cache_texture(
         tex_cache.insert(tex_ref.to_string(), Arc::clone(&arc));
         return Some(arc);
     }
+    let cache_key = if TexFile::is_preloadable_single_image(&bytes) {
+        let key = crate::bc_compress::tex_cache_key(&resolved_path, &bytes, 0, max_uncompressed_dim);
+        if let Some(bc) = crate::bc_compress::load_cached_bc(&key) {
+            let gpu_tex = GpuTexture::from_cached_bc(gpu, &bc, &resolved_path);
+            stats.bc_textures += 1;
+            let arc = Arc::new(gpu_tex);
+            tex_cache.insert(canonical_key, Arc::clone(&arc));
+            tex_cache.insert(tex_ref.to_string(), Arc::clone(&arc));
+            return Some(arc);
+        }
+        Some(key)
+    } else {
+        None
+    };
     let tf = match TexFile::from_bytes(&bytes) {
         Ok(tf) => tf,
         Err(err) => {
@@ -12225,7 +12500,13 @@ fn try_load_or_cache_texture(
             }
         }
     }
-    match GpuTexture::from_tex_file_capped(gpu, &tf, &resolved_path, max_uncompressed_dim) {
+    match GpuTexture::from_tex_file_capped_cached(
+        gpu,
+        &tf,
+        &resolved_path,
+        max_uncompressed_dim,
+        cache_key.as_deref(),
+    ) {
         Ok(gpu_tex) => {
             if gpu_tex.is_bc_compressed {
                 stats.bc_textures += 1;

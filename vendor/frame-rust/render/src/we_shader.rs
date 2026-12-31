@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use naga::back::wgsl;
 use naga::front::glsl::{self, Frontend};
@@ -222,19 +222,23 @@ where
     let mut visited = HashSet::new();
     let expanded = expand_includes(source, &include_resolver, &mut visited, 0)?;
 
-    // Fast path: check disk-backed translated WGSL + reflection cache (bypassed in unit tests
+    // Fast path: check bounded in-process RAM cache first (0 disk I/O + 0 JSON parse for
+    // multi-layer identical shaders and hot-swaps), then disk cache (bypassed in unit tests
     // and when `FRAME_DISABLE_SHADER_CACHE=1` is set).
-    let cache_path = shader_cache_file_path(
-        stage,
-        &expanded,
-        combos,
-        varying_locations,
-        vs_varying_types,
-    );
+    let cache_hash =
+        compute_shader_cache_hash(stage, &expanded, combos, varying_locations, vs_varying_types);
+    if !cfg!(test)
+        && std::env::var_os("FRAME_DISABLE_SHADER_CACHE").is_none()
+        && let Some(cached) = ram_shader_cache_get(cache_hash)
+    {
+        return Ok(cached);
+    }
+    let cache_path = shader_cache_file_path_for_hash(stage, cache_hash);
     if let Some(ref path) = cache_path
         && let Ok(bytes) = std::fs::read(path)
         && let Ok(cached) = serde_json::from_slice::<TranslatedShader>(&bytes)
     {
+        ram_shader_cache_put(cache_hash, cached.clone());
         return Ok(cached);
     }
 
@@ -320,6 +324,9 @@ where
         varying_types: final_varying_types,
         attribute_locations,
     };
+    if !cfg!(test) && std::env::var_os("FRAME_DISABLE_SHADER_CACHE").is_none() {
+        ram_shader_cache_put(cache_hash, translated.clone());
+    }
     if let Some(ref path) = cache_path
         && let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_ok()
@@ -375,16 +382,32 @@ fn shader_cache_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-fn shader_cache_file_path(
+fn ram_shader_cache() -> &'static Mutex<HashMap<(u64, u64), TranslatedShader>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), TranslatedShader>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)))
+}
+
+fn ram_shader_cache_get(key: (u64, u64)) -> Option<TranslatedShader> {
+    ram_shader_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+fn ram_shader_cache_put(key: (u64, u64), value: TranslatedShader) {
+    if let Ok(mut map) = ram_shader_cache().lock() {
+        if map.len() >= 256 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, value);
+    }
+}
+
+fn shader_cache_file_path_for_hash(
     stage: WeShaderStage,
-    expanded: &str,
-    combos: &BTreeMap<String, i64>,
-    varying_locations: Option<&BTreeMap<String, u32>>,
-    vs_varying_types: Option<&BTreeMap<String, String>>,
+    (h1, h2): (u64, u64),
 ) -> Option<PathBuf> {
     let dir = shader_cache_dir()?;
-    let (h1, h2) =
-        compute_shader_cache_hash(stage, expanded, combos, varying_locations, vs_varying_types);
     let prefix = match stage {
         WeShaderStage::Vertex => "vs",
         WeShaderStage::Fragment => "fs",

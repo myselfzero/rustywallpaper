@@ -16,6 +16,7 @@ const CHUNK_BYTES: u32 = 64 * 1024;
 /// Hands out uniform blocks and uploads the ones that changed.
 pub(crate) struct UniformArena {
     device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     alignment: u32,
     chunks: RefCell<Vec<Rc<Chunk>>>,
     shader_modules: RefCell<HashMap<(u64, u64, usize), Rc<wgpu::ShaderModule>>>,
@@ -43,14 +44,24 @@ impl UniformArena {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self {
             device: device.clone(),
+            pipeline_cache: None,
             alignment: device.limits().min_uniform_buffer_offset_alignment.max(16),
             chunks: RefCell::new(Vec::new()),
             shader_modules: RefCell::new(HashMap::new()),
         }
     }
 
+    pub(crate) fn with_pipeline_cache(mut self, cache: Option<&wgpu::PipelineCache>) -> Self {
+        self.pipeline_cache = cache.cloned();
+        self
+    }
+
     pub(crate) const fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
     }
 
     /// Compiles `wgsl` once per distinct source in this arena, avoiding redundant DXC/naga

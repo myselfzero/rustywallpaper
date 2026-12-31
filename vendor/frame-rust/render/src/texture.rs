@@ -229,6 +229,33 @@ impl GpuTexture {
         }
     }
 
+    /// Uploads a pre-compressed GPU-ready BC1/BC3 texture from `.rwtex` cache or the
+    /// GPU compute compressor directly into VRAM.
+    pub(crate) fn from_cached_bc(
+        gpu: &GpuContext,
+        bc: &crate::bc_compress::BcTextureData,
+        label: &str,
+    ) -> Self {
+        let blocks_x = bc.tex_size.0 / 4;
+        let blocks_y = bc.tex_size.1 / 4;
+        let bpr = blocks_x * bc.kind.block_bytes();
+        let mut gpu_tex = upload_raw_2d(
+            gpu,
+            label,
+            bc.kind.wgpu_format(),
+            bc.tex_size,
+            bc.image_size,
+            &bc.blocks,
+            bpr,
+            blocks_y,
+            bc.flags_raw,
+            true,
+            0,
+        );
+        gpu_tex.natural_size = bc.natural_size;
+        gpu_tex
+    }
+
     /// Uploads a parsed `.tex` file directly into GPU VRAM without downscaling.
     pub fn from_tex_file(gpu: &GpuContext, tex: &TexFile, label: &str) -> Result<Self> {
         Self::from_tex_file_capped(gpu, tex, label, None)
@@ -247,6 +274,19 @@ impl GpuTexture {
         Self::from_tex_image_capped(gpu, tex, 0, label, max_uncompressed_dim)
     }
 
+    /// Like [`Self::from_tex_file_capped`], additionally persisting GPU-compressed BC1/BC3
+    /// textures under `cache_key` in the `.rwtex` disk cache.
+    pub(crate) fn from_tex_file_capped_cached(
+        gpu: &GpuContext,
+        tex: &TexFile,
+        label: &str,
+        max_uncompressed_dim: Option<u32>,
+        cache_key: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_tex_image_capped_inner(gpu, tex, 0, label, max_uncompressed_dim, cache_key)
+            .map(|(tex, _)| tex)
+    }
+
     /// Uploads a specific atlas image page (`image_index`, e.g. multi-page `TEXS` spritesheets)
     /// from a parsed `.tex` file directly into GPU VRAM with zero-copy BC1/BC2/BC3 upload.
     pub fn from_tex_image_capped(
@@ -256,6 +296,38 @@ impl GpuTexture {
         label: &str,
         max_uncompressed_dim: Option<u32>,
     ) -> Result<Self> {
+        Self::from_tex_image_capped_inner(gpu, tex, image_index, label, max_uncompressed_dim, None)
+            .map(|(tex, _)| tex)
+    }
+
+    /// Like [`Self::from_tex_image_capped`], returning `(texture, wrote_rwtex_cache)` when
+    /// `cache_key` is supplied so spritesheet loaders know when every page is disk-cached.
+    pub(crate) fn from_tex_image_capped_cached(
+        gpu: &GpuContext,
+        tex: &TexFile,
+        image_index: usize,
+        label: &str,
+        max_uncompressed_dim: Option<u32>,
+        cache_key: Option<&str>,
+    ) -> Result<(Self, bool)> {
+        Self::from_tex_image_capped_inner(
+            gpu,
+            tex,
+            image_index,
+            label,
+            max_uncompressed_dim,
+            cache_key,
+        )
+    }
+
+    fn from_tex_image_capped_inner(
+        gpu: &GpuContext,
+        tex: &TexFile,
+        image_index: usize,
+        label: &str,
+        max_uncompressed_dim: Option<u32>,
+        cache_key: Option<&str>,
+    ) -> Result<(Self, bool)> {
         if tex.is_video_mp4 {
             return Err(RenderError::TextureUpload(format!(
                 "`{label}` is an embedded MP4 video texture (not yet supported as a static GPU texture)"
@@ -285,6 +357,8 @@ impl GpuTexture {
         }
         let img_w = tex.header.image_width.clamp(1, mip_w);
         let img_h = tex.header.image_height.clamp(1, mip_h);
+
+        let is_spritesheet = tex.spritesheet.is_some();
 
         // Attempt zero-copy direct BC1/BC2/BC3 upload first for maximum VRAM efficiency.
         if raw_gpu
@@ -334,16 +408,53 @@ impl GpuTexture {
                     levels.push((mw, mh, &m.data[..need], bpr, by));
                 }
                 if !levels.is_empty() {
-                    return Ok(upload_raw_2d_mips(
-                        gpu,
-                        label,
-                        wgpu_fmt,
-                        (mip_w, mip_h),
-                        (img_w, img_h),
-                        &levels,
-                        tex.header.flags_raw,
-                        true,
-                        we_fmt_id,
+                    // For oversized non-spritesheet native BC textures with precomputed mipmaps
+                    // (e.g. 4K-5K DXT5 layers on a 1080p/1440p monitor), start at the highest
+                    // mip level that fits near `max_uncompressed_dim` (zero CPU cost, 4x less VRAM).
+                    if !is_spritesheet
+                        && levels.len() > 1
+                        && let Some(max_dim) = max_uncompressed_dim
+                        && mip_w.max(mip_h) > max_dim
+                    {
+                        let budget = max_dim.saturating_mul(5) / 4;
+                        if let Some(start_lvl) = levels
+                            .iter()
+                            .position(|&(mw, mh, _, _, _)| mw.max(mh) <= budget)
+                            && start_lvl > 0
+                        {
+                            let (tw, th, _, _, _) = levels[start_lvl];
+                            let sx = tw as f32 / mip_w as f32;
+                            let sy = th as f32 / mip_h as f32;
+                            let sw = ((img_w as f32 * sx).round() as u32).clamp(1, tw);
+                            let sh = ((img_h as f32 * sy).round() as u32).clamp(1, th);
+                            let mut gpu_tex = upload_raw_2d_mips(
+                                gpu,
+                                label,
+                                wgpu_fmt,
+                                (tw, th),
+                                (sw, sh),
+                                &levels[start_lvl..],
+                                tex.header.flags_raw,
+                                true,
+                                we_fmt_id,
+                            );
+                            gpu_tex.natural_size = (img_w, img_h);
+                            return Ok((gpu_tex, false));
+                        }
+                    }
+                    return Ok((
+                        upload_raw_2d_mips(
+                            gpu,
+                            label,
+                            wgpu_fmt,
+                            (mip_w, mip_h),
+                            (img_w, img_h),
+                            &levels,
+                            tex.header.flags_raw,
+                            true,
+                            we_fmt_id,
+                        ),
+                        false,
                     ));
                 }
             }
@@ -361,6 +472,94 @@ impl GpuTexture {
             let bytes_per_row = mip_w * bpp;
             let expected = (bytes_per_row as usize) * (mip_h as usize);
             if mip.data.len() >= expected {
+                // For uncompressed RGBA8 color textures, crop away WE's empty power-of-two
+                // padding (on non-spritesheets) and GPU-compress to native BC1/BC3 so large
+                // raw backgrounds and spritesheets consume 4x-16x less VRAM/commit.
+                if tex.header.format == TexFormat::Rgba8888 {
+                    let (vis_w, vis_h) = if is_spritesheet {
+                        (mip_w, mip_h)
+                    } else {
+                        (img_w, img_h)
+                    };
+                    let natural = (vis_w, vis_h);
+                    if let Some(max_dim) = max_uncompressed_dim
+                        && vis_w.max(vis_h) > max_dim
+                        && let Some(src) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                            mip_w,
+                            mip_h,
+                            &mip.data[..expected],
+                        )
+                    {
+                        let (mut new_w, mut new_h) = reduced_size(vis_w, vis_h, Some(max_dim));
+                        if bc_ok
+                            && crate::bc_compress::should_compress_rgba(
+                                label,
+                                new_w,
+                                new_h,
+                                tex.header.flags_raw,
+                            )
+                        {
+                            new_w = snap_dim_4(new_w);
+                            new_h = snap_dim_4(new_h);
+                        }
+                        let resized = if vis_w == mip_w && vis_h == mip_h {
+                            image::imageops::resize(
+                                &src,
+                                new_w,
+                                new_h,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        } else {
+                            let sub = image::imageops::crop_imm(&src, 0, 0, vis_w, vis_h);
+                            image::imageops::resize(
+                                &*sub,
+                                new_w,
+                                new_h,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        };
+                        return Ok(upload_rgba_or_compress(
+                            gpu,
+                            label,
+                            (new_w, new_h),
+                            natural,
+                            resized.as_raw(),
+                            tex.header.flags_raw,
+                            is_spritesheet,
+                            cache_key,
+                        ));
+                    }
+                    let bc_eligible = bc_ok
+                        && crate::bc_compress::should_compress_rgba(
+                            label,
+                            vis_w,
+                            vis_h,
+                            tex.header.flags_raw,
+                        )
+                        && (!is_spritesheet
+                            || (vis_w.is_multiple_of(4) && vis_h.is_multiple_of(4)));
+                    if bc_eligible {
+                        let cropped_owned;
+                        let rgba_slice: &[u8] = if vis_w == mip_w {
+                            &mip.data[..(vis_w as usize) * (vis_h as usize) * 4]
+                        } else {
+                            cropped_owned =
+                                crop_rgba_subrect(&mip.data[..expected], mip_w, vis_w, vis_h);
+                            &cropped_owned
+                        };
+                        return Ok(upload_rgba_or_compress(
+                            gpu,
+                            label,
+                            (vis_w, vis_h),
+                            natural,
+                            rgba_slice,
+                            tex.header.flags_raw,
+                            is_spritesheet,
+                            cache_key,
+                        ));
+                    }
+                }
+
                 let mut levels: Vec<(u32, u32, &[u8], u32, u32)> = Vec::new();
                 for (lvl, m) in img.mipmaps.iter().enumerate() {
                     let exp_w = (mip_w >> lvl).max(1);
@@ -381,13 +580,11 @@ impl GpuTexture {
                     if let Some(max_dim) = max_uncompressed_dim
                         && mip_w.max(mip_h) > max_dim
                     {
-                        let natural = if tex.spritesheet.is_some() {
+                        let natural = if is_spritesheet {
                             (mip_w, mip_h)
                         } else {
                             (img_w, img_h)
                         };
-                        // If a precomputed mip level already fits within `max_dim`, upload
-                        // from that level directly with zero CPU resampling.
                         if let Some(start_lvl) = levels
                             .iter()
                             .position(|&(mw, mh, _, _, _)| mw.max(mh) <= max_dim)
@@ -408,56 +605,22 @@ impl GpuTexture {
                                 we_fmt_id,
                             );
                             gpu_tex.natural_size = natural;
-                            return Ok(gpu_tex);
-                        }
-                        // Downscale oversized raw `Rgba8888` textures (e.g. 8K single-mip
-                        // spritesheets or backgrounds) directly from the borrowed mip slice
-                        // to avoid cloning 250+ MiB CPU buffers and overshooting VRAM/commit.
-                        if tex.header.format == TexFormat::Rgba8888
-                            && let Some(src) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
-                                mip_w,
-                                mip_h,
-                                &mip.data[..expected],
-                            )
-                        {
-                            let (new_w, new_h) = reduced_size(mip_w, mip_h, Some(max_dim));
-                            let scale_x = new_w as f32 / mip_w as f32;
-                            let scale_y = new_h as f32 / mip_h as f32;
-                            let new_img_w = ((img_w as f32 * scale_x).round() as u32).clamp(1, new_w);
-                            let new_img_h = ((img_h as f32 * scale_y).round() as u32).clamp(1, new_h);
-                            let resized = image::imageops::resize(
-                                &src,
-                                new_w,
-                                new_h,
-                                image::imageops::FilterType::Triangle,
-                            );
-                            let mut gpu_tex = upload_raw_2d(
-                                gpu,
-                                label,
-                                wgpu_fmt,
-                                (new_w, new_h),
-                                (new_img_w, new_img_h),
-                                resized.as_raw(),
-                                new_w * 4,
-                                new_h,
-                                tex.header.flags_raw,
-                                false,
-                                we_fmt_id,
-                            );
-                            gpu_tex.natural_size = natural;
-                            return Ok(gpu_tex);
+                            return Ok((gpu_tex, false));
                         }
                     }
-                    return Ok(upload_raw_2d_mips(
-                        gpu,
-                        label,
-                        wgpu_fmt,
-                        (mip_w, mip_h),
-                        (img_w, img_h),
-                        &levels,
-                        tex.header.flags_raw,
+                    return Ok((
+                        upload_raw_2d_mips(
+                            gpu,
+                            label,
+                            wgpu_fmt,
+                            (mip_w, mip_h),
+                            (img_w, img_h),
+                            &levels,
+                            tex.header.flags_raw,
+                            false,
+                            we_fmt_id,
+                        ),
                         false,
-                        we_fmt_id,
                     ));
                 }
             }
@@ -478,9 +641,18 @@ impl GpuTexture {
             && orig_w.max(orig_h) > max_dim
         {
             if let Some(img) = image::RgbaImage::from_raw(orig_w, orig_h, decoded.pixels) {
-                let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
-                let new_w = ((orig_w as f32 * scale).round() as u32).max(1);
-                let new_h = ((orig_h as f32 * scale).round() as u32).max(1);
+                let (mut new_w, mut new_h) = reduced_size(orig_w, orig_h, Some(max_dim));
+                if bc_ok
+                    && crate::bc_compress::should_compress_rgba(
+                        label,
+                        new_w,
+                        new_h,
+                        tex.header.flags_raw,
+                    )
+                {
+                    new_w = snap_dim_4(new_w);
+                    new_h = snap_dim_4(new_h);
+                }
                 let resized = image::imageops::resize(
                     &img,
                     new_w,
@@ -488,39 +660,31 @@ impl GpuTexture {
                     image::imageops::FilterType::Triangle,
                 );
                 drop(img);
-                let mut gpu_tex = upload_raw_2d(
+                return Ok(upload_rgba_or_compress(
                     gpu,
                     label,
-                    wgpu::TextureFormat::Rgba8Unorm,
                     (new_w, new_h),
-                    (new_w, new_h),
+                    (orig_w, orig_h),
                     resized.as_raw(),
-                    new_w * 4,
-                    new_h,
                     tex.header.flags_raw,
-                    false,
-                    0,
-                );
-                gpu_tex.natural_size = (orig_w, orig_h);
-                return Ok(gpu_tex);
+                    is_spritesheet,
+                    cache_key,
+                ));
             }
             return Err(RenderError::TextureUpload(format!(
                 "decode `{label}`: invalid RGBA buffer dimensions"
             )));
         }
 
-        Ok(upload_raw_2d(
+        Ok(upload_rgba_or_compress(
             gpu,
             label,
-            wgpu::TextureFormat::Rgba8Unorm,
             (orig_w, orig_h),
             (orig_w, orig_h),
             &decoded.pixels,
-            orig_w * 4,
-            orig_h,
             tex.header.flags_raw,
-            false,
-            0,
+            is_spritesheet,
+            cache_key,
         ))
     }
 
@@ -590,6 +754,73 @@ impl GpuTexture {
         let h = self.texture_size.1.max(1) as f32;
         [1.0 / w, 1.0 / h, w, h]
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_rgba_or_compress(
+    gpu: &GpuContext,
+    label: &str,
+    size: (u32, u32),
+    natural_size: (u32, u32),
+    rgba: &[u8],
+    flags_raw: u32,
+    is_spritesheet: bool,
+    cache_key: Option<&str>,
+) -> (GpuTexture, bool) {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let allow_bc = gpu.supports_bc_compression()
+        && crate::bc_compress::should_compress_rgba(label, w, h, flags_raw)
+        && (!is_spritesheet || (w.is_multiple_of(4) && h.is_multiple_of(4)));
+    if allow_bc {
+        let kind = crate::bc_compress::choose_bc_kind(rgba);
+        if let Some((tex_size, blocks)) = gpu.bc_encoder().compress_rgba(gpu, w, h, rgba, kind) {
+            let bc = crate::bc_compress::BcTextureData {
+                kind,
+                tex_size,
+                image_size: (w, h),
+                natural_size,
+                flags_raw,
+                blocks,
+            };
+            let cached = if let Some(key) = cache_key {
+                crate::bc_compress::save_cached_bc(key, &bc);
+                true
+            } else {
+                false
+            };
+            return (GpuTexture::from_cached_bc(gpu, &bc, label), cached);
+        }
+    }
+    let mut gpu_tex = upload_raw_2d(
+        gpu,
+        label,
+        wgpu::TextureFormat::Rgba8Unorm,
+        (w, h),
+        (w, h),
+        rgba,
+        w * 4,
+        h,
+        flags_raw,
+        false,
+        0,
+    );
+    gpu_tex.natural_size = natural_size;
+    (gpu_tex, false)
+}
+
+fn crop_rgba_subrect(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let src_bpr = (src_w as usize) * 4;
+    let dst_bpr = (dst_w as usize) * 4;
+    let mut out = Vec::with_capacity(dst_bpr * (dst_h as usize));
+    for y in 0..(dst_h as usize) {
+        let start = y * src_bpr;
+        out.extend_from_slice(&src[start..start + dst_bpr]);
+    }
+    out
+}
+
+fn snap_dim_4(d: u32) -> u32 {
+    ((d + 2) & !3).max(4)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,10 +1084,12 @@ mod tests {
         let uploaded = GpuTexture::from_tex_file_capped(&gpu, &parsed, "test-rgba-cap", Some(8))
             .expect("upload capped Rgba8888 .tex");
 
-        assert_eq!(uploaded.texture_size, (8, 4));
-        assert_eq!(uploaded.image_size, (6, 4));
+        // Visible 12x8 region is cropped out of 16x8 POT padding before capping to max_dim = 8,
+        // avoiding wasted resolution/VRAM on blank padding while preserving natural_size = (12, 8).
+        assert_eq!(uploaded.texture_size, (8, 5));
+        assert_eq!(uploaded.image_size, (8, 5));
         assert_eq!(uploaded.natural_size, (12, 8));
-        assert!((uploaded.uv_scale[0] - 0.75).abs() < 1e-6);
+        assert!((uploaded.uv_scale[0] - 1.0).abs() < 1e-6);
         gpu.flush_uploads();
     }
 }

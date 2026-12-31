@@ -1,7 +1,8 @@
 //! `wgpu` instance, adapter, device, and presentation strategy management.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -96,6 +97,9 @@ pub struct GpuContext {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    bc_encoder: OnceLock<crate::bc_compress::BcGpuEncoder>,
+    rt_pool: Mutex<HashMap<(u32, u32), Vec<Weak<crate::texture::GpuTexture>>>>,
     summary: AdapterSummary,
     device_lost: Arc<AtomicBool>,
     pending_upload_bytes: AtomicUsize,
@@ -222,6 +226,8 @@ impl GpuContext {
         }
         // Helper shaders of `ShaderWallpaper` read their pictures smoothly.
         required_features |= adapter.features() & wgpu::Features::FLOAT32_FILTERABLE;
+        // Enable wgpu pipeline caching whenever supported by the backend (Vulkan, etc.).
+        required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("frame-rust-device"),
@@ -250,11 +256,27 @@ impl GpuContext {
             lost_flag.store(true, Ordering::Release);
         });
 
+        let pipeline_cache = if device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            let initial = load_pipeline_cache_bytes(&info);
+            Some(unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("frame-rust-pipeline-cache"),
+                    data: initial.as_deref(),
+                    fallback: true,
+                })
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
+            pipeline_cache,
+            bc_encoder: OnceLock::new(),
+            rt_pool: Mutex::new(HashMap::new()),
             summary: AdapterSummary {
                 name: info.name,
                 backend: info.backend,
@@ -289,6 +311,78 @@ impl GpuContext {
     #[must_use]
     pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// Returns the optional persistent `wgpu::PipelineCache` (when supported by the backend).
+    #[must_use]
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
+    }
+
+    /// Returns the lazily initialized GPU compute BC1/BC3 texture encoder for this device.
+    pub(crate) fn bc_encoder(&self) -> &crate::bc_compress::BcGpuEncoder {
+        self.bc_encoder
+            .get_or_init(|| crate::bc_compress::BcGpuEncoder::new(self))
+    }
+
+    /// Returns a shared transient off-screen `Rgba8Unorm` render target for `(w, h, slot)`.
+    ///
+    /// Uses `Weak` references so multiple scenes/monitors on the same `GpuContext` reuse the same
+    /// scratch ping-pong render targets sequentially, while unused targets are freed immediately
+    /// when no compiled pass retains an `Arc`.
+    pub(crate) fn get_or_alloc_rt(
+        &self,
+        w: u32,
+        h: u32,
+        slot: usize,
+    ) -> Arc<crate::texture::GpuTexture> {
+        let key = (w.max(1), h.max(1));
+        let mut guard = self.rt_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_default();
+        if entry.len() <= slot {
+            entry.resize_with(slot + 1, Weak::new);
+        }
+        if let Some(existing) = entry[slot].upgrade() {
+            return existing;
+        }
+        let rt = Arc::new(crate::texture::GpuTexture::render_target(
+            self,
+            key.0,
+            key.1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &format!("rt-pool-{}x{}-{slot}", key.0, key.1),
+        ));
+        entry[slot] = Arc::downgrade(&rt);
+        if guard.len() > 32 {
+            guard.retain(|_, slots| slots.iter().any(|w| w.strong_count() > 0));
+        }
+        rt
+    }
+
+    /// Persists the `wgpu::PipelineCache` blob to disk (capped at 32 MiB) when supported.
+    pub fn save_pipeline_cache(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(cache) = &self.pipeline_cache else {
+            return;
+        };
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        if data.is_empty() || data.len() > 32 * 1024 * 1024 {
+            return;
+        }
+        let info = self.adapter.get_info();
+        if let Some(path) = pipeline_cache_path(&info)
+            && let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_ok()
+        {
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, &data).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
     }
 
     /// Returns metadata about the selected GPU adapter.
@@ -434,4 +528,29 @@ impl GpuContext {
             view_formats: vec![],
         })
     }
+}
+
+fn pipeline_cache_path(info: &wgpu::AdapterInfo) -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let key = wgpu::util::pipeline_cache_key(info)?;
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    Some(
+        base.join("RustyWallpaper")
+            .join("cache")
+            .join("pipeline")
+            .join(key),
+    )
+}
+
+fn load_pipeline_cache_bytes(info: &wgpu::AdapterInfo) -> Option<Vec<u8>> {
+    let path = pipeline_cache_path(info)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    Some(bytes)
 }
